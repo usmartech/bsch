@@ -9,8 +9,8 @@
 
 # Roadmap — Unified school governance
 
-- [ ] Audit module dependencies, central settings, authorization and live database policies; record baseline.
-- [ ] Centralize configuration and authorization gaps with dependency-aware changes.
-- [ ] Enforce tenant-safe configuration and connected record contracts through migrations where necessary.
-- [ ] Add regression coverage and run applicable tests and browser workflows.
-- [ ] Document evidence, migration status and remaining limitations.
+- [x] Audit module dependencies, central settings, authorization and live database policies; record baseline.
+- [x] Foundation: school memberships, school-scoped roles, restrictive tenant boundaries, same-school link checks, atomic config saves, membership-based school resolver, profile-role fallback removed.
+- [ ] Module integration: canonical student/guardian links in assignments, exams, lessons and regrades (replace name/phone/email matching); exam answer/attempt ownership; timetable period bypass.
+- [ ] Module integration: library server-side loan/renewal policy, messaging channel/audience checks, publicity retention/banner limits, finance save/activation atomicity and billing idempotency.
+- [ ] Signed-in workflow verification (not available: external database blocks preview sign-in).
