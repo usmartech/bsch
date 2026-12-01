@@ -1,6 +1,9 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { assertPeriodOpen } from "@/lib/academic-calendar.server";
+import { assertPeriodOpen, loadRules } from "@/lib/academic-calendar.server";
+import { assertLearningRead, loadLearnerRecords, requireStudentEnrollment } from "@/lib/learning-access.server";
+import { canReadLearningRecord, assertAttemptOwner, assertAnswerSet } from "@/lib/learning-access";
+import { activeAssessmentTypes } from "@/lib/academic-rules";
 import { assertTeaches, loadTeachingScope } from "@/lib/teaching.server";
 import {
   examIdSchema,
@@ -12,25 +15,6 @@ import {
   evaluateAnswerCorrectness,
 } from "@/lib/exams.schemas";
 
-/** Helper to find admission record for current student user. */
-async function findStudentAdmission(supabase: any, userId: string) {
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("full_name, role")
-    .eq("id", userId)
-    .maybeSingle();
-
-  if (!profile) return null;
-
-  const { data: admission } = await supabase
-    .from("admissions")
-    .select("id, class_admitted, student_name")
-    .or(`id.eq.${userId},student_name.ilike.${profile.full_name}`)
-    .maybeSingle();
-
-  return admission;
-}
-
 /** List exams accessible to current user (admins see all, teachers see scope, students see class exams). */
 export const listExams = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
@@ -41,23 +25,17 @@ export const listExams = createServerFn({ method: "GET" })
       .select("*, exam_questions(count), exam_submissions(id, student_id, status, total_score)")
       .order("created_at", { ascending: false });
 
+    const learners = scope.isAdmin || scope.role === "staff" ? [] : await loadLearnerRecords(context.supabase, context.userId);
     if (!scope.isAdmin) {
-      if (scope.classes.length > 0) {
-        q = q.in("class_name", scope.classes);
-      } else {
-        const admission = await findStudentAdmission(context.supabase, context.userId);
-        if (admission?.class_admitted) {
-          q = q.eq("class_name", admission.class_admitted).in("status", ["published", "closed", "archived"]);
-        } else {
-          // Fallback for students: allow viewing all published/closed exams
-          q = q.in("status", ["published", "closed", "archived"]);
-        }
-      }
+      const classes = scope.role === "staff" ? scope.classes : learners.map((l) => l.class_admitted);
+      if (!classes.length) return [];
+      q = q.in("class_name", classes);
+      if (scope.role !== "staff") q = q.in("status", ["published", "closed", "archived"]);
     }
 
     const { data, error } = await q;
     if (error) throw new Error(error.message);
-    return data ?? [];
+    return (data ?? []).filter((exam) => canReadLearningRecord(scope, learners, exam, ["published", "closed", "archived"]));
   });
 
 /** Fetch full details of an exam, including questions and existing submission if any. */
@@ -69,22 +47,13 @@ export const getExamDetails = createServerFn({ method: "GET" })
 
     const { data: exam, error } = await context.supabase
       .from("exams_quizzes")
-      .select("*, exam_questions(*)")
+      .select("*")
       .eq("id", data.id)
       .single();
 
     if (error || !exam) throw new Error("Exam not found.");
 
-    if (!scope.isAdmin) {
-      if (scope.classes.length > 0) {
-        assertTeaches(scope, exam.class_name, exam.subject);
-      }
-    }
-
-    // Sort questions by orderIndex
-    const rawQuestions = ((exam.exam_questions as any[]) || []).sort(
-      (a, b) => (a.order_index ?? 0) - (b.order_index ?? 0),
-    );
+    await assertLearningRead(context.supabase, context.userId, scope, exam, ["published", "closed", "archived"]);
 
     // Fetch existing submission
     const { data: submission } = await context.supabase
@@ -94,10 +63,18 @@ export const getExamDetails = createServerFn({ method: "GET" })
       .eq("student_id", context.userId)
       .maybeSingle();
 
-    const isStudent = !scope.isAdmin && scope.classes.length === 0;
+    const isStudent = !scope.isAdmin && scope.role !== "staff";
+    const revealAnswers = !isStudent || (submission?.status === "graded" && exam.show_results_immediately);
+    // Questions are privileged: the browser must never query answer-key columns directly.
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: rawQuestions, error: questionsError } = await supabaseAdmin.from("exam_questions")
+      .select(revealAnswers ? "*" : "id, question_text, question_type, points, options, order_index")
+      .eq("school_id", exam.school_id).eq("exam_id", exam.id).order("order_index");
+    if (questionsError) throw new Error("Could not read exam questions.");
 
     // Map questions to camelCase for UI compatibility and sanitize for students
-    const questions = rawQuestions.map((q) => {
+    const questions = (rawQuestions ?? []).map((raw) => {
+      const q = raw as any;
       const questionObj = {
         id: q.id,
         questionText: q.question_text || "",
@@ -109,7 +86,7 @@ export const getExamDetails = createServerFn({ method: "GET" })
         orderIndex: q.order_index ?? 0,
       };
 
-      if (isStudent && exam.status === "published" && submission?.status !== "graded") {
+      if (!revealAnswers) {
         questionObj.correctAnswer = "";
         questionObj.explanation = "";
       }
@@ -119,7 +96,7 @@ export const getExamDetails = createServerFn({ method: "GET" })
     return {
       ...exam,
       questions,
-      userSubmission: submission ?? null,
+      userSubmission: submission && !revealAnswers ? { ...submission, total_score: null, exam_answers: [] } : submission ?? null,
     };
   });
 
@@ -153,6 +130,11 @@ export const saveExam = createServerFn({ method: "POST" })
     let examId = data.id;
 
     if (examId) {
+      const { data: existing, error: readError } = await context.supabase.from("exams_quizzes")
+        .select("class_name, subject, term").eq("id", examId).maybeSingle();
+      if (readError || !existing) throw new Error("Exam not found.");
+      assertTeaches(scope, existing.class_name, existing.subject);
+      await assertPeriodOpen(context.supabase, { period: existing.term });
       const { error } = await context.supabase
         .from("exams_quizzes")
         .update(examRow)
@@ -220,7 +202,7 @@ export const startExamAttempt = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { data: exam, error } = await context.supabase
       .from("exams_quizzes")
-      .select("status, term, start_time, end_time")
+      .select("status, term, start_time, end_time, class_name")
       .eq("id", data.id)
       .single();
 
@@ -239,6 +221,8 @@ export const startExamAttempt = createServerFn({ method: "POST" })
       }
     }
 
+    const admission = await requireStudentEnrollment(context.supabase, context.userId, exam.class_name);
+
     // Check for existing attempt
     const { data: existing } = await context.supabase
       .from("exam_submissions")
@@ -251,14 +235,12 @@ export const startExamAttempt = createServerFn({ method: "POST" })
       return { submissionId: existing.id, status: existing.status };
     }
 
-    const admission = await findStudentAdmission(context.supabase, context.userId);
-
     const { data: inserted, error: subErr } = await context.supabase
       .from("exam_submissions")
       .insert({
         exam_id: data.id,
         student_id: context.userId,
-        admission_id: admission?.id ?? null,
+        admission_id: admission.id,
         started_at: new Date().toISOString(),
         status: "in_progress",
       })
@@ -274,12 +256,25 @@ export const submitExamAnswers = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((d: unknown) => submitExamSchema.parse(d))
   .handler(async ({ data, context }) => {
-    const { data: questions } = await context.supabase
-      .from("exam_questions")
-      .select("*")
-      .eq("exam_id", data.examId);
-
-    if (!questions) throw new Error("Questions not found.");
+    const { data: attempt, error: attemptError } = await context.supabase.from("exam_submissions")
+      .select("*, exams_quizzes(*)").eq("id", data.submissionId).maybeSingle();
+    if (attemptError || !attempt?.exams_quizzes) throw new Error("Exam attempt not found.");
+    assertAttemptOwner(attempt, context.userId, data.examId);
+    const exam = attempt.exams_quizzes;
+    await requireStudentEnrollment(context.supabase, context.userId, exam.class_name, attempt.admission_id);
+    await assertPeriodOpen(context.supabase, { period: exam.term });
+    if (exam.status !== "published" || !isExamActiveWindow(exam.start_time, exam.end_time).isActive) {
+      throw new Error("The exam is not open for submission.");
+    }
+    if (Date.now() > Date.parse(attempt.started_at) + Number(exam.duration_minutes) * 60_000) {
+      throw new Error("The time allowed for this exam has expired.");
+    }
+    // Auto-grading needs hidden answer keys; elevated access follows ownership and tenant validation.
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: questions, error: questionError } = await supabaseAdmin.from("exam_questions")
+      .select("*").eq("school_id", attempt.school_id).eq("exam_id", data.examId);
+    if (questionError || !questions) throw new Error("Questions not found.");
+    assertAnswerSet(questions.map((q) => q.id), data.answers.map((a) => a.questionId));
 
     let calculatedTotalScore = 0;
     let requiresManualGrading = false;
@@ -316,24 +311,19 @@ export const submitExamAnswers = createServerFn({ method: "POST" })
       })
       .filter(Boolean);
 
-    await context.supabase.from("exam_answers").delete().eq("submission_id", data.submissionId);
-    const { error: ansErr } = await context.supabase.from("exam_answers").insert(answerRows as any[]);
-    if (ansErr) throw new Error(ansErr.message);
-
     const submissionStatus = requiresManualGrading ? "submitted" : "graded";
+    const { error: saveError } = await supabaseAdmin.rpc("persist_exam_result", {
+      _submission_id: data.submissionId,
+      _student_id: context.userId,
+      _exam_id: data.examId,
+      _school_id: attempt.school_id,
+      _answers: answerRows as any,
+      _status: submissionStatus,
+      _score: calculatedTotalScore,
+    });
+    if (saveError) throw new Error("Could not save the exam result; the attempt may already have been submitted.");
+    return { success: true, status: submissionStatus, score: exam.show_results_immediately ? calculatedTotalScore : null };
 
-    const { error: subErr } = await context.supabase
-      .from("exam_submissions")
-      .update({
-        submitted_at: new Date().toISOString(),
-        status: submissionStatus,
-        total_score: calculatedTotalScore,
-      })
-      .eq("id", data.submissionId);
-
-    if (subErr) throw new Error(subErr.message);
-
-    return { success: true, status: submissionStatus, score: calculatedTotalScore };
   });
 
 /** Grade subjective answers and finalize total submission score. */
@@ -345,7 +335,7 @@ export const gradeSubmission = createServerFn({ method: "POST" })
 
     const { data: sub } = await context.supabase
       .from("exam_submissions")
-      .select("*, exams_quizzes(class_name, subject)")
+      .select("*, exams_quizzes(class_name, subject, term)")
       .eq("id", data.submissionId)
       .single();
 
@@ -353,16 +343,28 @@ export const gradeSubmission = createServerFn({ method: "POST" })
 
     const examInfo = sub.exams_quizzes as any;
     assertTeaches(scope, examInfo.class_name, examInfo.subject);
+    await assertPeriodOpen(context.supabase, { period: examInfo.term });
+    const { data: ownedAnswers, error: answerError } = await context.supabase.from("exam_answers")
+      .select("id, exam_questions(points)").eq("submission_id", data.submissionId);
+    if (answerError || !ownedAnswers) throw new Error("Could not verify submission answers.");
+    assertAnswerSet(ownedAnswers.map((a) => a.id), data.gradedAnswers.map((a) => a.answerId));
+    for (const grade of data.gradedAnswers) {
+      const owned = ownedAnswers.find((a) => a.id === grade.answerId);
+      if (!owned?.exam_questions || grade.pointsAwarded > Number(owned.exam_questions.points)) {
+        throw new Error("Awarded points cannot exceed the saved question maximum.");
+      }
+    }
 
     for (const g of data.gradedAnswers) {
-      await context.supabase
+      const { error: updateError } = await context.supabase
         .from("exam_answers")
         .update({
           points_awarded: g.pointsAwarded,
           is_correct: g.isCorrect,
           feedback: g.feedback,
         })
-        .eq("id", g.answerId);
+        .eq("id", g.answerId).eq("submission_id", data.submissionId);
+      if (updateError) throw new Error("Could not save the awarded points.");
     }
 
     const { data: allAnswers } = await context.supabase
@@ -405,7 +407,10 @@ export const syncExamToAssessment = createServerFn({ method: "POST" })
     assertTeaches(scope, exam.class_name, exam.subject);
     await assertPeriodOpen(context.supabase, { period: exam.term });
 
-    const assessmentType = exam.exam_type === "quiz" ? "Quiz" : "Exam";
+    if (sub.status !== "graded") throw new Error("Only a graded exam can be recorded as an assessment.");
+    const rules = await loadRules(context.supabase);
+    const assessmentType = activeAssessmentTypes(rules).find((name) => name.toLowerCase() === exam.exam_type.toLowerCase());
+    if (!assessmentType) throw new Error("Activate this exam type in Academic Configuration before recording the assessment.");
 
     const { error } = await context.supabase.from("student_assessments").insert({
       admission_id: sub.admission_id,

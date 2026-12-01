@@ -7,26 +7,9 @@ import {
   lessonIdSchema,
   lessonInputSchema,
 } from "@/lib/lessons.schemas";
+import { assertLearningRead, assertQuizLink, loadLearnerRecords, requireStudentEnrollment } from "@/lib/learning-access.server";
+import { canReadLearningRecord } from "@/lib/learning-access";
 import { parseVideoUrl } from "@/lib/lessons";
-
-/** Helper to find student admission record. */
-async function findStudentAdmission(supabase: any, userId: string) {
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("full_name, role")
-    .eq("id", userId)
-    .maybeSingle();
-
-  if (!profile) return null;
-
-  const { data: admission } = await supabase
-    .from("admissions")
-    .select("id, class_admitted, student_name")
-    .or(`id.eq.${userId},student_name.ilike.${profile.full_name}`)
-    .maybeSingle();
-
-  return admission;
-}
 
 /** List accessible lessons filtered by teaching scope for staff/admin or class enrollment for students. */
 export const listLessons = createServerFn({ method: "GET" })
@@ -40,23 +23,18 @@ export const listLessons = createServerFn({ method: "GET" })
       .order("order_index", { ascending: true })
       .order("created_at", { ascending: false });
 
+    const learners = scope.isAdmin || scope.role === "staff" ? [] : await loadLearnerRecords(context.supabase, context.userId);
     if (!scope.isAdmin) {
-      if (scope.classes.length > 0) {
-        q = q.in("class_name", scope.classes);
-      } else {
-        const admission = await findStudentAdmission(context.supabase, context.userId);
-        if (admission?.class_admitted) {
-          q = q.eq("class_name", admission.class_admitted).in("status", ["published", "archived"]);
-        } else {
-          q = q.in("status", ["published", "archived"]);
-        }
-      }
+      const classes = scope.role === "staff" ? scope.classes : learners.map((l) => l.class_admitted);
+      if (!classes.length) return [];
+      q = q.in("class_name", classes);
+      if (scope.role !== "staff") q = q.in("status", ["published", "archived"]);
     }
 
     const { data, error } = await q;
     if (error) throw new Error(error.message);
 
-    return (data ?? []).map((lesson: any) => {
+    return (data ?? []).filter((lesson) => canReadLearningRecord(scope, learners, lesson, ["published", "archived"])).map((lesson: any) => {
       const completions = lesson.lesson_completions || [];
       const userCompletion = completions.find((c: any) => c.student_id === context.userId);
       return {
@@ -77,6 +55,8 @@ export const listAvailableQuizzes = createServerFn({ method: "GET" })
       : {},
   )
   .handler(async ({ data, context }) => {
+    const scope = await loadTeachingScope(context.supabase, context.userId);
+    if (!scope.isAdmin && scope.role !== "staff") return [];
     let q = context.supabase
       .from("exams_quizzes")
       .select("id, title, description, class_name, subject, total_marks, pass_mark, status")
@@ -92,7 +72,7 @@ export const listAvailableQuizzes = createServerFn({ method: "GET" })
 
     const { data: quizzes, error } = await q;
     if (error) throw new Error(error.message);
-    return quizzes ?? [];
+    return (quizzes ?? []).filter((quiz) => canReadLearningRecord(scope, [], quiz));
   });
 
 /** Fetch full details of a specific lesson, including attached quiz details. */
@@ -104,15 +84,13 @@ export const getLessonDetails = createServerFn({ method: "GET" })
 
     const { data: lesson, error } = await context.supabase
       .from("lessons")
-      .select("*, exams_quizzes(*, exam_questions(*))")
+      .select("*, exams_quizzes(id, title, pass_mark, total_marks, status)")
       .eq("id", data.id)
       .single();
 
     if (error || !lesson) throw new Error("Lesson not found.");
 
-    if (!scope.isAdmin && scope.classes.length > 0) {
-      assertTeaches(scope, lesson.class_name, lesson.subject);
-    }
+    await assertLearningRead(context.supabase, context.userId, scope, lesson, ["published", "archived"]);
 
     // Fetch student completion status
     const { data: completion } = await context.supabase
@@ -152,6 +130,14 @@ export const saveLesson = createServerFn({ method: "POST" })
     const scope = await loadTeachingScope(context.supabase, context.userId);
     assertTeaches(scope, data.className, data.subject);
 
+    if (data.id) {
+      const { data: existing, error } = await context.supabase.from("lessons")
+        .select("class_name, subject, term").eq("id", data.id).maybeSingle();
+      if (error || !existing) throw new Error("Lesson not found.");
+      assertTeaches(scope, existing.class_name, existing.subject);
+      await assertPeriodOpen(context.supabase, { period: existing.term });
+    }
+    if (data.quizId) await assertQuizLink(context.supabase, data.quizId, data);
     let assignedQuizId = data.quizId ?? null;
 
     // Handle inline quiz creation if requested
@@ -281,6 +267,11 @@ export const completeLesson = createServerFn({ method: "POST" })
 
     if (error || !lesson) throw new Error("Lesson not found.");
 
+    if (lesson.status !== "published") throw new Error("This lesson is not open for completion.");
+    await assertPeriodOpen(context.supabase, { period: lesson.term });
+    const admission = await requireStudentEnrollment(context.supabase, context.userId, lesson.class_name);
+    let verifiedSubmissionId: string | null = null;
+
     // If lesson requires a completion quiz, check quiz submission & score
     if (lesson.quiz_id) {
       const { data: submission } = await context.supabase
@@ -294,21 +285,22 @@ export const completeLesson = createServerFn({ method: "POST" })
         throw new Error("You must complete and pass the lesson quiz before marking this lesson as finished.");
       }
 
-      const passMark = Number(lesson.exams_quizzes?.pass_mark ?? 50);
+      if (lesson.exams_quizzes?.pass_mark == null) throw new Error("The lesson quiz has no saved pass mark.");
+      verifiedSubmissionId = submission.id;
+      if (data.quizSubmissionId && data.quizSubmissionId !== verifiedSubmissionId) throw new Error("Quiz attempt does not belong to this lesson.");
+      const passMark = Number(lesson.exams_quizzes.pass_mark);
       if (Number(submission.total_score) < passMark) {
         throw new Error(`Your quiz score (${submission.total_score}) is below the pass mark (${passMark}). Please retake the quiz.`);
       }
     }
-
-    const admission = await findStudentAdmission(context.supabase, context.userId);
 
     const { error: compErr } = await context.supabase
       .from("lesson_completions")
       .upsert({
         lesson_id: data.lessonId,
         student_id: context.userId,
-        admission_id: admission?.id ?? null,
-        quiz_submission_id: data.quizSubmissionId ?? null,
+        admission_id: admission.id,
+        quiz_submission_id: verifiedSubmissionId,
         completed_at: new Date().toISOString(),
       }, { onConflict: "lesson_id,student_id" });
 

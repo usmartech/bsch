@@ -1,6 +1,8 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { assertPeriodOpen, loadRules } from "@/lib/academic-calendar.server";
+import { assertLearningRead, loadLearnerRecords, requireStudentEnrollment } from "@/lib/learning-access.server";
+import { canReadLearningRecord } from "@/lib/learning-access";
 import { activeAssessmentTypes } from "@/lib/academic-rules";
 import { assertTeaches, loadTeachingScope } from "@/lib/teaching.server";
 import { type LatePenaltyType,  calculateLatePenalty } from "@/lib/assignments";
@@ -54,42 +56,17 @@ export const listAssignments = createServerFn({ method: "GET" })
       .select("*, assignment_submissions(id, admission_id, group_id, submitted_at, graded_at, final_score)")
       .order("due_date", { ascending: false });
 
-    if (!scope.isAdmin && scope.role === "staff") {
-      if (scope.classes.length === 0) return [];
-      query = query.in("class_name", scope.classes);
-    } else if (scope.role === "student" || scope.role === "parent") {
-      let studentClasses: string[] = [];
-      if (scope.role === "student") {
-        const { data: profile } = await context.supabase
-          .from("profiles")
-          .select("email, phone")
-          .eq("id", context.userId)
-          .maybeSingle();
-        if (profile) {
-          const { data: admission } = await context.supabase
-            .from("admissions")
-            .select("class_admitted")
-            .or(`parent_phone.eq.${profile.phone || '___'},student_name.ilike.%${profile.email || '___'}%`)
-            .limit(1);
-          if (admission?.[0]?.class_admitted) {
-            studentClasses = [admission[0].class_admitted];
-          }
-        }
-      } else if (scope.role === "parent") {
-        const { data: family } = await context.supabase
-          .from("admissions")
-          .select("class_admitted");
-        studentClasses = [...new Set((family ?? []).map((f) => f.class_admitted))];
-      }
-      if (studentClasses.length > 0) {
-        query = query.in("class_name", studentClasses);
-      }
+    const learners = scope.isAdmin || scope.role === "staff" ? [] : await loadLearnerRecords(context.supabase, context.userId);
+    const classes = scope.role === "staff" ? scope.classes : learners.map((l) => l.class_admitted);
+    if (!scope.isAdmin) {
+      if (!classes.length) return [];
+      query = query.in("class_name", classes);
     }
 
     const { data, error } = await query;
     if (error) throw new Error(error.message);
 
-    return (data ?? []).map((row) => ({
+    return (data ?? []).filter((row) => canReadLearningRecord(scope, learners, row)).map((row) => ({
       id: row.id,
       title: row.title,
       description: row.description,
@@ -127,6 +104,8 @@ export const getAssignmentDetails = createServerFn({ method: "GET" })
       .eq("id", data.id)
       .single();
     if (aErr || !assignment) throw new Error("Assignment not found.");
+    const scope = await loadTeachingScope(context.supabase, context.userId);
+    const learners = await assertLearningRead(context.supabase, context.userId, scope, assignment);
 
     const { data: groups } = await context.supabase
       .from("assignment_groups")
@@ -162,7 +141,8 @@ export const getAssignmentDetails = createServerFn({ method: "GET" })
         createdBy: assignment.created_by,
         createdAt: assignment.created_at,
       },
-      groups: (groups ?? []).map((g) => ({
+      groups: (groups ?? []).filter((g) => scope.isAdmin || scope.role === "staff" ||
+        g.assignment_group_members?.some((m) => learners.some((l) => l.id === m.admission_id))).map((g) => ({
         id: g.id,
         groupName: g.group_name,
         members: (g.assignment_group_members ?? []).map((m: {
@@ -176,7 +156,9 @@ export const getAssignmentDetails = createServerFn({ method: "GET" })
           admissionNumber: m.admissions?.admission_number ?? null,
         })),
       })),
-      submissions: (submissions ?? []).map((s) => ({
+      submissions: (submissions ?? []).filter((s) => scope.isAdmin || scope.role === "staff" ||
+        learners.some((l) => l.id === s.admission_id) || (s.group_id && groups?.some((g) =>
+          g.id === s.group_id && g.assignment_group_members?.some((m) => learners.some((l) => l.id === m.admission_id))))).map((s) => ({
         id: s.id,
         assignmentId: s.assignment_id,
         admissionId: s.admission_id,
@@ -241,6 +223,7 @@ export const saveAssignment = createServerFn({ method: "POST" })
         .select("class_name, subject, term")
         .eq("id", data.id)
         .maybeSingle();
+      if (!existing) throw new Error("Assignment not found.");
       if (existing) {
         await assertPeriodOpen(context.supabase, { period: existing.term });
         assertTeaches(scope, existing.class_name, existing.subject);
@@ -357,24 +340,18 @@ export const submitAssignment = createServerFn({ method: "POST" })
       throw new Error("Submissions for this assignment are closed as the deadline or cutoff period has passed.");
     }
 
-    let resolvedAdmissionId = data.admissionId ?? null;
-    if (!resolvedAdmissionId && !data.groupId) {
-      const { data: profile } = await context.supabase
-        .from("profiles")
-        .select("email, phone")
-        .eq("id", context.userId)
-        .maybeSingle();
-
-      if (profile) {
-        const { data: studentRecord } = await context.supabase
-          .from("admissions")
-          .select("id")
-          .or(`parent_phone.eq.${profile.phone || '___'},student_name.ilike.%${profile.email || '___'}%`)
-          .limit(1)
-          .maybeSingle();
-        if (studentRecord) resolvedAdmissionId = studentRecord.id;
+    await assertPeriodOpen(context.supabase, { period: assignment.term });
+    const learner = await requireStudentEnrollment(context.supabase, context.userId, assignment.class_name, data.admissionId);
+    if (assignment.submission_mode === "group") {
+      if (!data.groupId) throw new Error("Choose your assigned group.");
+      const { data: group, error: groupError } = await context.supabase.from("assignment_groups")
+        .select("assignment_id, assignment_group_members(admission_id)").eq("id", data.groupId).maybeSingle();
+      if (groupError || !group || group.assignment_id !== assignment.id ||
+          !group.assignment_group_members.some((m) => m.admission_id === learner.id)) {
+        throw new Error("You can submit only for your own group in this assignment.");
       }
-    }
+    } else if (data.groupId) throw new Error("This assignment accepts individual submissions only.");
+    const resolvedAdmissionId = data.groupId ? null : learner.id;
 
     const submissionRow = {
       assignment_id: data.assignmentId,
@@ -482,47 +459,25 @@ export const requestRegrade = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { data: submission, error: sErr } = await context.supabase
       .from("assignment_submissions")
-      .select("id, graded_at, submitted_by, admission_id, group_id")
+      .select("id, graded_at, submitted_by, admission_id, group_id, assignments(class_name, term)")
       .eq("id", data.submissionId)
       .single();
 
     if (sErr || !submission) throw new Error("Submission not found.");
     if (!submission.graded_at) throw new Error("Cannot request a regrade on an ungraded submission.");
 
-    // Enforce ownership: verify user submitted work or belongs to the group / admission
-    const isOwner = submission.submitted_by === context.userId;
-    let isMember = false;
-
-    if (!isOwner && submission.group_id) {
-      const { data: groupMember } = await context.supabase
-        .from("assignment_group_members")
-        .select("id, admissions(id)")
-        .eq("group_id", submission.group_id);
-
-      if (groupMember && groupMember.length > 0) {
-        const { data: profile } = await context.supabase
-          .from("profiles")
-          .select("email, phone")
-          .eq("id", context.userId)
-          .maybeSingle();
-
-        if (profile) {
-          const { data: studentRecord } = await context.supabase
-            .from("admissions")
-            .select("id")
-            .or(`parent_phone.eq.${profile.phone || "___"},student_name.ilike.%${profile.email || "___"}%`)
-            .maybeSingle();
-
-          if (studentRecord) {
-            isMember = groupMember.some((m: any) => m.admissions?.id === studentRecord.id);
-          }
-        }
-      }
+    const assignment = submission.assignments;
+    if (!assignment) throw new Error("Assignment not found.");
+    await assertPeriodOpen(context.supabase, { period: assignment.term });
+    const learner = await requireStudentEnrollment(context.supabase, context.userId, assignment.class_name);
+    let ownsSubmission = submission.admission_id === learner.id;
+    if (submission.group_id) {
+      const { data: members, error } = await context.supabase.from("assignment_group_members")
+        .select("admission_id").eq("group_id", submission.group_id).eq("admission_id", learner.id);
+      if (error) throw new Error("Could not verify group ownership.");
+      ownsSubmission = !!members?.length;
     }
-
-    if (!isOwner && !isMember) {
-      throw new Error("Unauthorized: You can only request a regrade on your own assignment submission.");
-    }
+    if (!ownsSubmission) throw new Error("You can request a regrade only on your own submission.");
 
     const { data: inserted, error } = await context.supabase
       .from("assignment_regrade_requests")

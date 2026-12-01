@@ -8,26 +8,8 @@ import {
   slotIdSchema,
   timetableSlotInputSchema,
 } from "@/lib/timetable.schemas";
+import { assertQuizLink, loadLearnerRecords } from "@/lib/learning-access.server";
 import { checkSlotConflict } from "@/lib/timetable";
-
-/** Helper to find admission record for current student user. */
-async function findStudentAdmission(supabase: any, userId: string) {
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("full_name, role")
-    .eq("id", userId)
-    .maybeSingle();
-
-  if (!profile) return null;
-
-  const { data: admission } = await supabase
-    .from("admissions")
-    .select("id, class_admitted, student_name")
-    .or(`id.eq.${userId},student_name.ilike.${profile.full_name}`)
-    .maybeSingle();
-
-  return admission;
-}
 
 /** Fetch timetable slots accessible to the current user. */
 export const listTimetableSlots = createServerFn({ method: "GET" })
@@ -56,16 +38,10 @@ export const listTimetableSlots = createServerFn({ method: "GET" })
     }
 
     if (!scope.isAdmin) {
-      if (scope.classes.length > 0) {
-        // Staff member: see slots for their assigned classes or where they are assigned as teacher
-        q = q.or(`class_name.in.(${scope.classes.map((c) => `"${c}"`).join(",")}),teacher_id.eq.${context.userId}`);
-      } else {
-        // Student/Parent: see slots for student's admitted class
-        const admission = await findStudentAdmission(context.supabase, context.userId);
-        if (admission?.class_admitted) {
-          q = q.eq("class_name", admission.class_admitted);
-        }
-      }
+      const learners = scope.role === "staff" ? [] : await loadLearnerRecords(context.supabase, context.userId);
+      const classes = scope.role === "staff" ? scope.classes : learners.map((l) => l.class_admitted);
+      if (!classes.length) return [];
+      q = q.in("class_name", classes);
     }
 
     const { data: slots, error } = await q;
@@ -147,14 +123,25 @@ export const saveTimetableSlot = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((d: unknown) => timetableSlotInputSchema.parse(d))
   .handler(async ({ data, context }) => {
-    if (data.term) {
-      await assertPeriodOpen(context.supabase, { period: data.term });
-    }
+    await assertPeriodOpen(context.supabase, { period: data.term, ...(data.specificDate ? { date: data.specificDate } : {}) });
 
     const school = await resolveProvisionedSchool(context.supabase);
     const scope = await loadTeachingScope(context.supabase, context.userId);
     if (data.subject && data.className) {
       assertTeaches(scope, data.className, data.subject);
+    }
+
+    if (data.id) {
+      const { data: old, error } = await context.supabase.from("timetable_slots")
+        .select("class_name, subject, term, specific_date").eq("id", data.id).maybeSingle();
+      if (error || !old) throw new Error("Timetable slot not found.");
+      assertTeaches(scope, old.class_name, old.subject);
+      await assertPeriodOpen(context.supabase, { period: old.term, ...(old.specific_date ? { date: old.specific_date } : {}) });
+    }
+    if (data.quizId) await assertQuizLink(context.supabase, data.quizId, data);
+    if (data.teacherId) {
+      const assigned = await loadTeachingScope(context.supabase, data.teacherId);
+      assertTeaches(assigned, data.className, data.subject);
     }
 
     // Check scheduling conflicts
@@ -289,9 +276,7 @@ export const deleteTimetableSlot = createServerFn({ method: "POST" })
 
     if (findErr || !existing) throw new Error("Timetable slot not found.");
 
-    if (existing.term) {
-      await assertPeriodOpen(context.supabase, { period: existing.term });
-    }
+    await assertPeriodOpen(context.supabase, { period: existing.term });
 
     if (existing.class_name && existing.subject) {
       assertTeaches(scope, existing.class_name, existing.subject);

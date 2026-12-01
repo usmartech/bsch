@@ -65,7 +65,7 @@ export const inlineQuizInputSchema = z.object({
 export const timetableSlotInputSchema = z
   .object({
     id: z.string().uuid().optional(),
-    term: z.string().default(""),
+    term: z.string().trim().min(1, "Academic period is required."),
     className: z.string().trim().min(1, "Class is required."),
     subject: z.string().trim().min(1, "Subject is required."),
     dayOfWeek: z.enum(DAYS_OF_WEEK, {
