@@ -3894,6 +3894,18 @@ export type Database = {
         }[]
       }
       next_generated_number: { Args: { _kind: string }; Returns: string }
+      persist_exam_result: {
+        Args: {
+          _answers: Json
+          _exam_id: string
+          _school_id: string
+          _score: number
+          _status: string
+          _student_id: string
+          _submission_id: string
+        }
+        Returns: undefined
+      }
       resolve_school_context: {
         Args: Record<PropertyKey, never>
         Returns: string

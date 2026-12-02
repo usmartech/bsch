@@ -63,6 +63,7 @@ export const getExamDetails = createServerFn({ method: "GET" })
       .eq("student_id", context.userId)
       .maybeSingle();
 
+    if (!exam.school_id) throw new Error("Exam has no school.");
     const isStudent = !scope.isAdmin && scope.role !== "staff";
     const revealAnswers = !isStudent || (submission?.status === "graded" && exam.show_results_immediately);
     // Questions are privileged: the browser must never query answer-key columns directly.
@@ -259,7 +260,8 @@ export const submitExamAnswers = createServerFn({ method: "POST" })
     const { data: attempt, error: attemptError } = await context.supabase.from("exam_submissions")
       .select("*, exams_quizzes(*)").eq("id", data.submissionId).maybeSingle();
     if (attemptError || !attempt?.exams_quizzes) throw new Error("Exam attempt not found.");
-    assertAttemptOwner(attempt, context.userId, data.examId);
+    if (!attempt.school_id || !attempt.student_id) throw new Error("Exam attempt is incomplete.");
+    assertAttemptOwner({ ...attempt, student_id: attempt.student_id }, context.userId, data.examId);
     const exam = attempt.exams_quizzes;
     await requireStudentEnrollment(context.supabase, context.userId, exam.class_name, attempt.admission_id);
     await assertPeriodOpen(context.supabase, { period: exam.term });
