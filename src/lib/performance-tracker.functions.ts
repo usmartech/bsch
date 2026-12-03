@@ -2,11 +2,14 @@ import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { parseRules, RULES_FEATURE_KEY } from "@/lib/academic-rules";
 import { loadTeachingScope } from "@/lib/teaching.server";
+import { assertAcademicStudentAccess, loadAcademicStudentScope } from "@/lib/academic-access.server";
+import { assertPeriodOpen, loadRules } from "@/lib/academic-calendar.server";
+import { readSchoolSettings } from "@/lib/school.server";
+import { getPerformancePolicies } from "@/lib/performance-policies";
+import { isStaffOrAdmin } from "@/lib/admin.server";
 import {
   addInterventionNoteSchema,
   createInterventionSchema,
-  PERFORMANCE_RISK_RULES_FEATURE_KEY,
-  performanceRiskRulesSchema,
   studentProfileQuerySchema,
   trackerFilterSchema,
   updateInterventionSchema,
@@ -25,23 +28,6 @@ import {
 } from "./performance-tracker";
 
 /**
- * Parses tenant risk rules or returns default thresholds.
- */
-export function parsePerformanceRiskRules(raw: unknown) {
-  const parsed = performanceRiskRulesSchema.safeParse(raw);
-  return parsed.success
-    ? parsed.data
-    : {
-        academicMinScore: 50,
-        attendanceMinPercent: 75,
-        engagementMaxMissing: 20,
-        progressMaxDecline: 10,
-        smallGroupDisclosureLimit: 3,
-        version: 1,
-      };
-}
-
-/**
  * Returns dashboard KPI indicators, subject breakdowns, score distribution,
  * assessment type performance breakdown, educational level comparison,
  * and teacher assessment completion timeliness for current filters.
@@ -51,6 +37,7 @@ export const getPerformanceTrackerOverview = createServerFn({ method: "GET" })
   .inputValidator((d: unknown) => trackerFilterSchema.parse(d))
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
+    const learnerScope = await loadAcademicStudentScope(supabase, context.userId);
 
     const scope = await loadTeachingScope(supabase, userId);
 
@@ -59,22 +46,18 @@ export const getPerformanceTrackerOverview = createServerFn({ method: "GET" })
       await Promise.all([
         supabase
           .from("admissions")
-          .select("id, student_name, admission_number, class_admitted, gender")
+          .select("id, student_name, admission_number, class_admitted, gender").in("id", learnerScope.ids)
           .order("student_name"),
         supabase
           .from("student_assessments")
-          .select("id, admission_id, class_name, term, subject, assessment_type, score, out_of, created_at"),
+          .select("id, admission_id, class_name, term, subject, assessment_type, score, out_of, created_at").in("admission_id", learnerScope.ids),
         supabase
           .from("student_attendance")
-          .select("admission_id, attendance_date, status"),
+          .select("admission_id, attendance_date, status").in("admission_id", learnerScope.ids),
         supabase
           .from("interventions")
-          .select("id, admission_id, status, strategy, review_date"),
-        supabase
-          .from("tenant_settings")
-          .select("features")
-          .limit(1)
-          .maybeSingle(),
+          .select("id, admission_id, status, strategy, review_date").in("admission_id", learnerScope.ids),
+        readSchoolSettings(supabase).then((data) => ({ data })),
         supabase.from("school_classes").select("id, name, level_code"),
         supabase.from("subjects").select("name, level_code"),
       ]);
@@ -84,7 +67,7 @@ export const getPerformanceTrackerOverview = createServerFn({ method: "GET" })
 
     const features = (settingsRes.data?.features as Record<string, unknown> | null) ?? {};
     const academicRules = parseRules(features[RULES_FEATURE_KEY]);
-    const riskRules = parsePerformanceRiskRules(features[PERFORMANCE_RISK_RULES_FEATURE_KEY]);
+    const riskRules = getPerformancePolicies(academicRules);
 
     // Build class level_code lookup map
     const classLevelMap = new Map<string, string>();
@@ -315,11 +298,12 @@ export const getLongitudinalProgressData = createServerFn({ method: "GET" })
   .inputValidator((d: unknown) => trackerFilterSchema.parse(d))
   .handler(async ({ data, context }) => {
     const { supabase } = context;
+    const learnerScope = await loadAcademicStudentScope(supabase, context.userId);
 
     const [scoresRes, attendanceRes, settingsRes] = await Promise.all([
-      supabase.from("student_assessments").select("admission_id, class_name, term, subject, assessment_type, score, out_of"),
-      supabase.from("student_attendance").select("admission_id, attendance_date, status"),
-      supabase.from("tenant_settings").select("features").limit(1).maybeSingle(),
+      supabase.from("student_assessments").select("admission_id, class_name, term, subject, assessment_type, score, out_of").in("admission_id", learnerScope.ids),
+      supabase.from("student_attendance").select("admission_id, attendance_date, status").in("admission_id", learnerScope.ids),
+      readSchoolSettings(supabase).then((data) => ({ data })),
     ]);
 
     const academicRules = parseRules(
@@ -331,7 +315,7 @@ export const getLongitudinalProgressData = createServerFn({ method: "GET" })
     for (const sc of scoresRes.data ?? []) {
       const termKey = sc.term || "Term 1";
       if (!termMap.has(termKey)) termMap.set(termKey, []);
-      termMap.get(termKey)!.push({
+      termMap.get(termKey)?.push({
         admissionId: sc.admission_id,
         className: sc.class_name,
         term: sc.term,
@@ -364,7 +348,7 @@ export const getLongitudinalProgressData = createServerFn({ method: "GET" })
         label: term,
         avgScore,
         classAvgScore: avgScore !== null ? Math.round(avgScore * 10) / 10 : null,
-        attendanceRate: 88,
+        attendanceRate: calculateAttendanceRate((attendanceRes.data ?? []).filter((row: any) => studentIds.includes(row.admission_id)) as any).ratePercent,
       };
     });
 
@@ -380,18 +364,19 @@ export const getCrossAnalyticsData = createServerFn({ method: "GET" })
   .inputValidator((d: unknown) => trackerFilterSchema.parse(d))
   .handler(async ({ data, context }) => {
     const { supabase } = context;
+    const learnerScope = await loadAcademicStudentScope(supabase, context.userId);
 
     const [studentsRes, scoresRes, attendanceRes, assignmentsRes, settingsRes] = await Promise.all([
-      supabase.from("admissions").select("id, student_name, admission_number, class_admitted, gender"),
-      supabase.from("student_assessments").select("admission_id, class_name, term, subject, assessment_type, score, out_of"),
-      supabase.from("student_attendance").select("admission_id, attendance_date, status"),
-      supabase.from("assignment_submissions").select("admission_id, is_late, final_score"),
-      supabase.from("tenant_settings").select("features").limit(1).maybeSingle(),
+      supabase.from("admissions").select("id, student_name, admission_number, class_admitted, gender").in("id", learnerScope.ids),
+      supabase.from("student_assessments").select("admission_id, class_name, term, subject, assessment_type, score, out_of").in("admission_id", learnerScope.ids),
+      supabase.from("student_attendance").select("admission_id, attendance_date, status").in("admission_id", learnerScope.ids),
+      supabase.from("assignment_submissions").select("admission_id, is_late, final_score").in("admission_id", learnerScope.ids),
+      readSchoolSettings(supabase).then((data) => ({ data })),
     ]);
 
     const features = (settingsRes.data?.features as Record<string, unknown> | null) ?? {};
     const academicRules = parseRules(features[RULES_FEATURE_KEY]);
-    const riskRules = parsePerformanceRiskRules(features[PERFORMANCE_RISK_RULES_FEATURE_KEY]);
+    const riskRules = getPerformancePolicies(academicRules);
 
     const students: RawStudentData[] = (studentsRes.data ?? []).map((s) => ({
       id: s.id,
@@ -508,18 +493,19 @@ export const getAtRiskStudentsData = createServerFn({ method: "GET" })
   .inputValidator((d: unknown) => trackerFilterSchema.parse(d))
   .handler(async ({ data, context }) => {
     const { supabase } = context;
+    const learnerScope = await loadAcademicStudentScope(supabase, context.userId);
 
     const [studentsRes, scoresRes, attendanceRes, interventionsRes, settingsRes] = await Promise.all([
-      supabase.from("admissions").select("id, student_name, admission_number, class_admitted, gender"),
-      supabase.from("student_assessments").select("admission_id, class_name, term, subject, assessment_type, score, out_of"),
-      supabase.from("student_attendance").select("admission_id, attendance_date, status"),
-      supabase.from("interventions").select("id, admission_id, status, strategy, review_date, identified_need, target_outcome, baseline_performance, baseline_attendance"),
-      supabase.from("tenant_settings").select("features").limit(1).maybeSingle(),
+      supabase.from("admissions").select("id, student_name, admission_number, class_admitted, gender").in("id", learnerScope.ids),
+      supabase.from("student_assessments").select("admission_id, class_name, term, subject, assessment_type, score, out_of").in("admission_id", learnerScope.ids),
+      supabase.from("student_attendance").select("admission_id, attendance_date, status").in("admission_id", learnerScope.ids),
+      supabase.from("interventions").select("id, admission_id, status, strategy, review_date, identified_need, target_outcome, baseline_performance, baseline_attendance").in("admission_id", learnerScope.ids),
+      readSchoolSettings(supabase).then((data) => ({ data })),
     ]);
 
     const features = (settingsRes.data?.features as Record<string, unknown> | null) ?? {};
     const academicRules = parseRules(features[RULES_FEATURE_KEY]);
-    const riskRules = parsePerformanceRiskRules(features[PERFORMANCE_RISK_RULES_FEATURE_KEY]);
+    const riskRules = getPerformancePolicies(academicRules);
 
     const students: RawStudentData[] = (studentsRes.data ?? []).map((s) => ({
       id: s.id,
@@ -545,7 +531,7 @@ export const getAtRiskStudentsData = createServerFn({ method: "GET" })
     const allInterventions = interventionsRes.data ?? [];
     for (const inv of allInterventions) {
       if (!interventionMap.has(inv.admission_id)) interventionMap.set(inv.admission_id, []);
-      interventionMap.get(inv.admission_id)!.push(inv);
+      interventionMap.get(inv.admission_id)?.push(inv);
     }
 
     const atRiskStudents = students
@@ -617,27 +603,28 @@ export const getStudentAcademicProfile = createServerFn({ method: "GET" })
   .inputValidator((d: unknown) => studentProfileQuerySchema.parse(d))
   .handler(async ({ data, context }) => {
     const { supabase } = context;
+    const learnerScope = await loadAcademicStudentScope(supabase, context.userId);
 
     const [studentRes, scoresRes, attendanceRes, interventionsRes, settingsRes] = await Promise.all([
       supabase
         .from("admissions")
-        .select("id, student_name, admission_number, class_admitted, gender")
+        .select("id, student_name, admission_number, class_admitted, gender").in("id", learnerScope.ids)
         .eq("id", data.admissionId)
         .single(),
       supabase
         .from("student_assessments")
-        .select("admission_id, class_name, term, subject, assessment_type, score, out_of, created_at")
+        .select("admission_id, class_name, term, subject, assessment_type, score, out_of, created_at").in("admission_id", learnerScope.ids)
         .eq("admission_id", data.admissionId),
       supabase
         .from("student_attendance")
-        .select("admission_id, attendance_date, status")
+        .select("admission_id, attendance_date, status").in("admission_id", learnerScope.ids)
         .eq("admission_id", data.admissionId),
       supabase
         .from("interventions")
-        .select("*")
+        .select("*").in("admission_id", learnerScope.ids)
         .eq("admission_id", data.admissionId)
         .order("created_at", { ascending: false }),
-      supabase.from("tenant_settings").select("features").limit(1).maybeSingle(),
+      readSchoolSettings(supabase).then((data) => ({ data })),
     ]);
 
     if (studentRes.error || !studentRes.data) {
@@ -702,7 +689,14 @@ export const createInterventionPlan = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
 
+    const authorized = await assertAcademicStudentAccess(supabase, userId, data.admissionId);
+    await assertPeriodOpen(supabase, { period: data.term, date: data.startDate });
+    await assertPeriodOpen(supabase, { period: data.term, date: data.reviewDate, allowUpcoming: true });
+    const rules = await loadRules(supabase);
+    if (!rules.interventionStrategies.includes(data.strategy)) throw new Error("Select an intervention strategy configured in Academic Configuration.");
+    if (data.responsibleStaffId && !(await isStaffOrAdmin(supabase, data.responsibleStaffId))) throw new Error("Responsible staff must be a verified member of this school.");
     const payload = {
+      school_id: authorized.schoolId,
       admission_id: data.admissionId,
       term: data.term,
       academic_year: data.academicYear,
@@ -740,6 +734,10 @@ export const updateInterventionPlan = createServerFn({ method: "POST" })
   .inputValidator((d: unknown) => updateInterventionSchema.parse(d))
   .handler(async ({ data, context }) => {
     const { supabase } = context;
+    const { data: intervention, error: scopeError } = await supabase.from("interventions").select("admission_id, term").eq("id", data.id).single();
+    if (scopeError || !intervention) throw new Error("Intervention not found.");
+    await assertAcademicStudentAccess(supabase, context.userId, intervention.admission_id);
+    await assertPeriodOpen(supabase, { period: intervention.term });
 
     const { error } = await supabase
       .from("interventions")
@@ -764,6 +762,10 @@ export const addInterventionNote = createServerFn({ method: "POST" })
   .inputValidator((d: unknown) => addInterventionNoteSchema.parse(d))
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
+    const { data: intervention, error: scopeError } = await supabase.from("interventions").select("admission_id, term").eq("id", data.id).single();
+    if (scopeError || !intervention) throw new Error("Intervention not found.");
+    await assertAcademicStudentAccess(supabase, context.userId, intervention.admission_id);
+    await assertPeriodOpen(supabase, { period: intervention.term });
 
     const { data: existing, error: fetchErr } = await supabase
       .from("interventions")
@@ -791,44 +793,3 @@ export const addInterventionNote = createServerFn({ method: "POST" })
     return { success: true };
   });
 
-/**
- * Super admin or manager configuration to update performance risk thresholds.
- */
-export const updatePerformanceRiskRules = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
-  .inputValidator((d: unknown) => performanceRiskRulesSchema.parse(d))
-  .handler(async ({ data, context }) => {
-    const { supabase, userId } = context;
-
-    const scope = await loadTeachingScope(supabase, userId);
-    if (!scope.isAdmin) {
-      throw new Error("Only administrators can configure performance risk rules.");
-    }
-
-    const { data: currentSettings } = await supabase
-      .from("tenant_settings")
-      .select("id, features")
-      .limit(1)
-      .maybeSingle();
-
-    const existingFeatures = (currentSettings?.features as Record<string, unknown> | null) ?? {};
-
-    const updatedFeatures = {
-      ...existingFeatures,
-      [PERFORMANCE_RISK_RULES_FEATURE_KEY]: {
-        ...data,
-        version: (Number((existingFeatures[PERFORMANCE_RISK_RULES_FEATURE_KEY] as { version?: number } | undefined)?.version ?? 0)) + 1,
-      },
-    };
-
-    if (currentSettings) {
-      const { error } = await supabase
-        .from("tenant_settings")
-        .update({ features: updatedFeatures, updated_at: new Date().toISOString() })
-        .eq("id", currentSettings.id);
-
-      if (error) throw new Error(error.message);
-    }
-
-    return { success: true };
-  });

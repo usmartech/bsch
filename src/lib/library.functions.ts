@@ -2,19 +2,10 @@ import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { getRoles, logAudit } from "@/lib/admin.server";
 
-/** Staff-or-admin gate for library desk operations. */
-async function isStaffOrAdmin(supabase: any, userId: string): Promise<boolean> {
-  const roles = await getRoles(supabase, userId);
-  return roles.some((r) => ["super_admin", "school_manager", "staff"].includes(r));
-}
-
-async function assertStaffOrAdmin(supabase: any, userId: string): Promise<void> {
-  if (!(await isStaffOrAdmin(supabase, userId))) {
-    throw new Error("Staff or administrator access required.");
-  }
-}
+import { assertStaffOrAdmin, isStaffOrAdmin } from "@/lib/admin.server";
 import { resolveProvisionedSchool } from "@/lib/school.server";
-import { OPS_FEATURE_KEY, parseOpsRules } from "@/lib/operations-rules";
+import { loadOpsRules } from "@/lib/operations-rules.server";
+import { assertPeriodOpen } from "@/lib/academic-calendar.server";
 import {
   calculateDueDate,
   calculateLateFine,
@@ -38,14 +29,15 @@ import {
 } from "@/lib/library.schemas";
 import { calculatePaymentStatus } from "@/lib/fees-invoicing";
 
-export async function loadOpsRules(supabase: any) {
-  const { data } = await supabase
-    .from("tenant_settings")
-    .select("features")
-    .order("created_at", { ascending: true })
-    .limit(1)
-    .maybeSingle();
-  return parseOpsRules(data?.features?.[OPS_FEATURE_KEY]);
+async function persistLoan(supabase: any, actor: string, action: string, payload: Record<string, unknown>, maxLoans: number | null = null) {
+  const school = await resolveProvisionedSchool(supabase);
+  if (!school) throw new Error("School context unavailable.");
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const { data, error } = await supabaseAdmin.rpc("persist_library_loan", {
+    _action: action, _school_id: school.id, _actor: actor, _payload: payload as any, ...(maxLoans === null ? {} : { _max_loans: maxLoans }),
+  });
+  if (error) throw new Error(error.message);
+  return data as { id: string; success: boolean };
 }
 
 /** Get overall dashboard & library module metrics. */
@@ -311,6 +303,7 @@ export const autoPopulateBorrowerInfo = createServerFn({ method: "GET" })
   .inputValidator((d: unknown) => borrowerSearchSchema.parse(d))
   .handler(async ({ data, context }) => {
     const { supabase } = context;
+    await assertStaffOrAdmin(supabase, context.userId);
     const school = await resolveProvisionedSchool(supabase);
     const opsRules = await loadOpsRules(supabase);
     const policies = getLibraryPolicies(opsRules);
@@ -331,9 +324,7 @@ export const autoPopulateBorrowerInfo = createServerFn({ method: "GET" })
         .or(`student_name.ilike.%${term}%,admission_number.ilike.%${term}%,parent_email.ilike.%${term}%`)
         .limit(10);
 
-      if (school?.id) {
-
-      }
+      if (school?.id) admissionsQuery = admissionsQuery.eq("school_id", school.id);
 
       const { data: admissions } = await admissionsQuery;
 
@@ -552,66 +543,31 @@ export const issueLibraryLoan = createServerFn({ method: "POST" })
       throw new Error(`Book "${book.title}" is currently out of stock or unavailable.`);
     }
 
-    // 2. Verify borrower loan limit
-    let activeLoanQuery = supabase
-      .from("library_loans")
-      .select("id", { count: "exact", head: true })
-      .in("status", ["issued", "overdue"]);
-
-    if (data.borrowerAdmissionId) {
-      activeLoanQuery = activeLoanQuery.eq("borrower_admission_id", data.borrowerAdmissionId);
-    } else if (data.borrowerProfileId) {
-      activeLoanQuery = activeLoanQuery.eq("borrower_profile_id", data.borrowerProfileId);
+    if (!school) throw new Error("School context unavailable.");
+    await assertPeriodOpen(supabase, { date: data.issueDate });
+    let borrower: { profileId: string | null; admissionId: string | null; name: string; identifier: string; className: string; department: string };
+    if (data.borrowerType === "student") {
+      if (!data.borrowerAdmissionId) throw new Error("Select a saved student record.");
+      const { data: admission, error } = await supabase.from("admissions")
+        .select("id, student_profile_id, student_name, admission_number, class_admitted, status")
+        .eq("id", data.borrowerAdmissionId).eq("school_id", school.id).single();
+      if (error || !admission) throw new Error("Student record not found.");
+      borrower = { profileId: admission.student_profile_id, admissionId: admission.id, name: admission.student_name,
+        identifier: admission.admission_number ?? "", className: admission.class_admitted ?? "", department: "" };
+    } else {
+      if (!data.borrowerProfileId) throw new Error("Select a saved staff record.");
+      const { data: profile, error } = await supabase.from("profiles").select("id, full_name, employee_id, department, status")
+        .eq("id", data.borrowerProfileId).eq("school_id", school.id).single();
+      if (error || !profile || profile.status !== "active" || !(await isStaffOrAdmin(supabase, profile.id))) throw new Error("An active staff record is required.");
+      borrower = { profileId: profile.id, admissionId: null, name: profile.full_name, identifier: profile.employee_id ?? "", className: "", department: profile.department ?? "" };
     }
-
-    const { count: currentLoansCount } = await activeLoanQuery;
-    if ((currentLoansCount ?? 0) >= policies.maxLoans) {
-      throw new Error(
-        `Borrower ${data.borrowerName} has reached the maximum borrowing limit of ${policies.maxLoans} books.`,
-      );
-    }
-
-    // 3. Insert loan record
-    const loanRow = {
-      school_id: school?.id ?? null,
-      book_id: data.bookId,
-      borrower_type: data.borrowerType,
-      borrower_profile_id: data.borrowerProfileId || null,
-      borrower_admission_id: data.borrowerAdmissionId || null,
-      borrower_name: data.borrowerName,
-      borrower_identifier: data.borrowerIdentifier,
-      class_name: data.className,
-      department: data.department,
-      issue_date: data.issueDate,
-      due_date: data.dueDate,
-      status: "issued",
-      notes: data.notes,
-      issued_by: context.userId,
-    };
-
-    const { data: insertedLoan, error: loanErr } = await supabase
-      .from("library_loans")
-      .insert(loanRow)
-      .select("id")
-      .single();
-
-    if (loanErr) throw new Error(loanErr.message);
-
-    // 4. Decrement available copies
-    const { error: decrErr } = await supabase
-      .from("library_books")
-      .update({ available_copies: Math.max(0, book.available_copies - 1) })
-      .eq("id", data.bookId);
-
-    if (decrErr) throw new Error(decrErr.message);
-
-    await logAudit(supabase, context.userId, {
-      action: "library_loan_issued",
-      description: `Issued "${book.title}" to ${data.borrowerName} (${data.borrowerIdentifier || data.borrowerType})`,
-      details: { loanId: insertedLoan.id, bookId: data.bookId, dueDate: data.dueDate },
-    });
-
-    return { id: insertedLoan.id, success: true };
+    const dueDate = policies.loanDays === 0 ? data.dueDate : calculateDueDate(data.issueDate, policies.loanDays);
+    if (data.dueDate !== dueDate) throw new Error("Due date must follow the configured loan period.");
+    return persistLoan(supabase, context.userId, "issue", {
+      book_id: data.bookId, borrower_type: data.borrowerType, borrower_profile_id: borrower.profileId,
+      borrower_admission_id: borrower.admissionId, borrower_name: borrower.name, borrower_identifier: borrower.identifier,
+      class_name: borrower.className, department: borrower.department, issue_date: data.issueDate, due_date: dueDate, notes: data.notes,
+    }, policies.maxLoans);
   });
 
 /** Process a book return. */
@@ -632,38 +588,12 @@ export const returnLibraryLoan = createServerFn({ method: "POST" })
 
     if (loanErr || !loan) throw new Error("Loan record not found.");
 
-    // Calculate final fine
-    const fineCalc = calculateLateFine(loan.due_date, data.returnDate, policies.finePerDay);
-    const finalFine = data.fineAmount > 0 ? data.fineAmount : fineCalc.fineAmount;
-
-    // 1. Update loan status to returned
-    const { error: updateErr } = await supabase
-      .from("library_loans")
-      .update({
-        status: "returned",
-        return_date: data.returnDate,
-        fine_amount: finalFine,
-        fine_paid: finalFine <= 0,
-        notes: data.notes ? `${loan.notes}\n${data.notes}`.trim() : loan.notes,
-      })
-      .eq("id", data.loanId);
-
-    if (updateErr) throw new Error(updateErr.message);
-
-    // 2. Increment book available copies
-    if (loan.book_id && loan.library_books) {
-      await supabase
-        .from("library_books")
-        .update({ available_copies: loan.library_books.available_copies + 1 })
-        .eq("id", loan.book_id);
-    }
-
-    await logAudit(supabase, context.userId, {
-      action: "library_loan_returned",
-      description: `Returned book "${loan.library_books?.title || loan.book_id}" from ${loan.borrower_name}`,
-      details: { loanId: data.loanId, fineAmount: finalFine },
+    await assertPeriodOpen(supabase, { date: data.returnDate });
+    const finalFine = calculateLateFine(loan.due_date, data.returnDate, policies.finePerDay).fineAmount;
+    await persistLoan(supabase, context.userId, "return", {
+      id: loan.id, return_date: data.returnDate, fine_amount: finalFine,
+      notes: data.notes ? `${loan.notes}\n${data.notes}`.trim() : loan.notes,
     });
-
     return { success: true, fineAmount: finalFine };
   });
 
@@ -684,29 +614,15 @@ export const renewLibraryLoan = createServerFn({ method: "POST" })
 
     if (loanErr || !loan) throw new Error("Loan record not found.");
 
+    if (!(await isStaffOrAdmin(supabase, context.userId)) && loan.borrower_profile_id !== context.userId) throw new Error("Only the borrower or library staff can renew this loan.");
+    if (!["issued", "overdue"].includes(loan.status)) throw new Error("Only active loans can be renewed.");
+    const today = new Date().toISOString().slice(0, 10);
+    await assertPeriodOpen(supabase, { date: today });
     const eligibility = checkRenewalEligibility(loan.renewal_count || 0, policies.renewals);
-    if (!eligibility.eligible) {
-      throw new Error(eligibility.reason || "Loan cannot be renewed.");
-    }
-
-    const { error: updateErr } = await supabase
-      .from("library_loans")
-      .update({
-        due_date: data.extendedDueDate,
-        renewal_count: (loan.renewal_count || 0) + 1,
-        status: "issued",
-      })
-      .eq("id", data.loanId);
-
-    if (updateErr) throw new Error(updateErr.message);
-
-    await logAudit(supabase, context.userId, {
-      action: "library_loan_renewed",
-      description: `Renewed loan for "${loan.library_books?.title || loan.book_id}" for ${loan.borrower_name}`,
-      details: { loanId: data.loanId, newDueDate: data.extendedDueDate, renewalCount: loan.renewal_count + 1 },
-    });
-
-    return { success: true };
+    if (!eligibility.eligible) throw new Error(eligibility.reason || "Loan cannot be renewed.");
+    const dueDate = policies.loanDays === 0 ? data.extendedDueDate : calculateDueDate(today, policies.loanDays);
+    if (data.extendedDueDate !== dueDate || dueDate <= loan.due_date) throw new Error("Renewal date must extend the loan using the configured period.");
+    return persistLoan(supabase, context.userId, "renew", { id: loan.id, due_date: dueDate, renewal_count: (loan.renewal_count || 0) + 1 });
   });
 
 /** Mark late fine as paid. */
@@ -725,20 +641,7 @@ export const payLoanFine = createServerFn({ method: "POST" })
 
     if (loanErr || !loan) throw new Error("Loan record not found.");
 
-    const { error: updateErr } = await supabase
-      .from("library_loans")
-      .update({ fine_paid: true })
-      .eq("id", data.loanId);
-
-    if (updateErr) throw new Error(updateErr.message);
-
-    await logAudit(supabase, context.userId, {
-      action: "library_fine_paid",
-      description: `Marked fine of ${loan.fine_amount} as paid for ${loan.borrower_name}`,
-      details: { loanId: data.loanId, fineAmount: loan.fine_amount },
-    });
-
-    return { success: true };
+    return persistLoan(supabase, context.userId, "fine", { id: loan.id });
   });
 
 /** List book reservations. */

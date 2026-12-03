@@ -97,6 +97,7 @@ export function AcademicConfiguration() {
           <TabsTrigger value="calendar">Academic calendar</TabsTrigger>
           <TabsTrigger value="grading">Grading</TabsTrigger>
           <TabsTrigger value="types">Assessment types</TabsTrigger>
+          <TabsTrigger value="interventions">Intervention strategies</TabsTrigger>
           {RULE_SECTIONS.map((k) => <TabsTrigger key={k} value={k}>{SECTION_LABEL[k].title}</TabsTrigger>)}
         </TabsList>
 
@@ -178,6 +179,17 @@ export function AcademicConfiguration() {
               <SaveBar busy={busy} onSave={onSave} />
             </>
           )}
+        </TabsContent>
+
+        <TabsContent value="interventions" className="mt-6 space-y-4">
+          {!s ? <Spinner /> : <>
+            {s.rules.interventionStrategies.map((strategy, index) => <div key={index} className="flex items-center gap-2">
+              <Input aria-label="Intervention strategy" value={strategy} onChange={(event) => setRules({ ...s.rules, interventionStrategies: s.rules.interventionStrategies.map((value, i) => i === index ? event.target.value : value) })} />
+              <Button size="icon" variant="ghost" aria-label={`Delete ${strategy}`} onClick={() => setRules({ ...s.rules, interventionStrategies: s.rules.interventionStrategies.filter((_, i) => i !== index) })}><Trash2 className="size-4" /></Button>
+            </div>)}
+            <Button variant="outline" onClick={() => setRules({ ...s.rules, interventionStrategies: [...s.rules.interventionStrategies, ""] })}><Plus className="size-4" /> Add strategy</Button>
+            <SaveBar busy={busy} onSave={onSave} />
+          </>}
         </TabsContent>
 
         {RULE_SECTIONS.map((k) => (

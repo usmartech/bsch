@@ -3,7 +3,9 @@ import { createClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { resolveProvisionedSchool } from "@/lib/school.server";
-import { OPS_FEATURE_KEY, parseOpsRules } from "@/lib/operations-rules";
+import { loadOpsRules } from "@/lib/operations-rules.server";
+import { assertStaffOrAdmin } from "@/lib/admin.server";
+import { assertPeriodOpen } from "@/lib/academic-calendar.server";
 import {
   noticeSchema,
   circularSchema,
@@ -12,17 +14,7 @@ import {
   mediaGallerySchema,
 } from "./publicity.schemas";
 import { z } from "zod";
-import { calculatePublicityAnalytics } from "./publicity";
-
-export async function loadOpsRules(supabase: any) {
-  const { data } = await supabase
-    .from("tenant_settings")
-    .select("features")
-    .order("created_at", { ascending: true })
-    .limit(1)
-    .maybeSingle();
-  return parseOpsRules(data?.features?.[OPS_FEATURE_KEY]);
-}
+import { assertBannerPolicy } from "./publicity";
 
 // ----------------------------------------------------------------------
 // NOTICES
@@ -60,10 +52,10 @@ export const upsertPublicityNotice = createServerFn({ method: "POST" })
       .eq("id", userId)
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
-    if (profile.role !== "super_admin" && profile.role !== "school_manager" && profile.role !== "staff") {
-      throw new Error("Unauthorized to modify publicity notices");
-    }
+    await assertStaffOrAdmin(supabase, userId);
     const school = await resolveProvisionedSchool(supabase);
+
+    await assertPeriodOpen(supabase, { date: data.publishAt });
 
     const payload = {
       title: data.title,
@@ -114,9 +106,7 @@ export const deletePublicityNotice = createServerFn({ method: "POST" })
       .eq("id", userId)
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
-    if (profile.role !== "super_admin" && profile.role !== "school_manager" && profile.role !== "staff") {
-      throw new Error("Unauthorized to delete publicity notices");
-    }
+    await assertStaffOrAdmin(supabase, userId);
     const { error } = await supabase.from("publicity_notices").delete().eq("id", data.id);
     if (error) throw new Error(error.message);
     return { success: true };
@@ -150,10 +140,10 @@ export const upsertPublicityCircular = createServerFn({ method: "POST" })
       .eq("id", userId)
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
-    if (profile.role !== "super_admin" && profile.role !== "school_manager" && profile.role !== "staff") {
-      throw new Error("Unauthorized to modify circulars");
-    }
+    await assertStaffOrAdmin(supabase, userId);
     const school = await resolveProvisionedSchool(supabase);
+
+    await assertPeriodOpen(supabase, { date: data.issueDate });
 
     const payload = {
       reference_number: data.referenceNumber,
@@ -205,9 +195,7 @@ export const deletePublicityCircular = createServerFn({ method: "POST" })
       .eq("id", userId)
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
-    if (profile.role !== "super_admin" && profile.role !== "school_manager" && profile.role !== "staff") {
-      throw new Error("Unauthorized to delete circulars");
-    }
+    await assertStaffOrAdmin(supabase, userId);
     const { error } = await supabase.from("publicity_circulars").delete().eq("id", data.id);
     if (error) throw new Error(error.message);
     return { success: true };
@@ -241,10 +229,10 @@ export const upsertPublicityBanner = createServerFn({ method: "POST" })
       .eq("id", userId)
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
-    if (profile.role !== "super_admin" && profile.role !== "school_manager" && profile.role !== "staff") {
-      throw new Error("Unauthorized to modify banners");
-    }
+    await assertStaffOrAdmin(supabase, userId);
     const school = await resolveProvisionedSchool(supabase);
+
+    assertBannerPolicy(data.slides, await loadOpsRules(supabase));
 
     const payload = {
       title: data.title,
@@ -293,9 +281,7 @@ export const deletePublicityBanner = createServerFn({ method: "POST" })
       .eq("id", userId)
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
-    if (profile.role !== "super_admin" && profile.role !== "school_manager" && profile.role !== "staff") {
-      throw new Error("Unauthorized to delete banners");
-    }
+    await assertStaffOrAdmin(supabase, userId);
     const { error } = await supabase.from("publicity_banners").delete().eq("id", data.id);
     if (error) throw new Error(error.message);
     return { success: true };
@@ -329,10 +315,10 @@ export const upsertPublicityArticle = createServerFn({ method: "POST" })
       .eq("id", userId)
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
-    if (profile.role !== "super_admin" && profile.role !== "school_manager" && profile.role !== "staff") {
-      throw new Error("Unauthorized to modify articles");
-    }
+    await assertStaffOrAdmin(supabase, userId);
     const school = await resolveProvisionedSchool(supabase);
+
+    await assertPeriodOpen(supabase, { date: data.publicationDate });
 
     const payload = {
       title: data.title,
@@ -390,9 +376,7 @@ export const deletePublicityArticle = createServerFn({ method: "POST" })
       .eq("id", userId)
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
-    if (profile.role !== "super_admin" && profile.role !== "school_manager" && profile.role !== "staff") {
-      throw new Error("Unauthorized to delete articles");
-    }
+    await assertStaffOrAdmin(supabase, userId);
     const { error } = await supabase.from("publicity_articles").delete().eq("id", data.id);
     if (error) throw new Error(error.message);
     return { success: true };
@@ -426,9 +410,7 @@ export const upsertPublicityMediaGallery = createServerFn({ method: "POST" })
       .eq("id", userId)
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
-    if (profile.role !== "super_admin" && profile.role !== "school_manager" && profile.role !== "staff") {
-      throw new Error("Unauthorized to modify media gallery");
-    }
+    await assertStaffOrAdmin(supabase, userId);
     const school = await resolveProvisionedSchool(supabase);
 
     const payload = {
@@ -476,9 +458,7 @@ export const deletePublicityMediaGallery = createServerFn({ method: "POST" })
       .eq("id", userId)
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
-    if (profile.role !== "super_admin" && profile.role !== "school_manager" && profile.role !== "staff") {
-      throw new Error("Unauthorized to delete media gallery items");
-    }
+    await assertStaffOrAdmin(supabase, userId);
     const { error } = await supabase.from("publicity_media_gallery").delete().eq("id", data.id);
     if (error) throw new Error(error.message);
     return { success: true };

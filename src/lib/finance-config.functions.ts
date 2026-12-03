@@ -2,12 +2,9 @@ import { createServerFn } from "@tanstack/react-start";
 import { resolveProvisionedSchool } from "@/lib/school.server";
 import type { Json } from "@/integrations/supabase/types";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { assertAdmin, assertSuperAdmin, isSuperAdmin } from "@/lib/admin.server";
+import { assertAdmin, assertSuperAdmin } from "@/lib/admin.server";
 import {
-  DEFAULT_LISTS,
-  FINANCE_AREAS,
   STATUS_TRANSITIONS,
-  defaultSettings,
   getSection,
   type ConfigStatus,
 } from "@/lib/finance-config";
@@ -61,7 +58,7 @@ export const getFinanceConfiguration = createServerFn({ method: "POST" })
     if (!schoolId) {
       return { schools: schools ?? [], schoolId: null, sections: [], items: [], rules: [], audit: [] };
     }
-    await autoSeedIfEmpty(context as Ctx, schoolId);
+    
 
     const [sections, items, rules, auditRows] = await Promise.all([
       supabase
@@ -123,7 +120,7 @@ export const getActiveFinanceConfig = createServerFn({ method: "GET" })
         items: [],
         rules: [],
       };
-    await autoSeedIfEmpty(context as Ctx, school.id);
+    
 
     const [sections, items, rules] = await Promise.all([
       supabase
@@ -173,49 +170,17 @@ export const saveFinanceSection = createServerFn({ method: "POST" })
     const entry = getSection(data.sectionKey);
     if (!entry) throw new Error("Unknown configuration section.");
 
-    const { data: existing, error: rErr } = await supabase
-      .from("finance_config_sections")
-      .select("id, version, status")
-      .eq("school_id", data.schoolId)
-      .eq("section_key", data.sectionKey)
-      .order("version", { ascending: false });
-    if (rErr) throw new Error(rErr.message);
-
-    const draft = (existing ?? []).find((r: any) => r.status === "draft");
-    const nextVersion = ((existing ?? [])[0]?.version ?? 0) + 1;
-
-    if (draft && !data.newVersion) {
-      const { error } = await supabase
-        .from("finance_config_sections")
-        .update({
-          payload: data.payload as NonNullable<Json>,
-          notes: data.notes,
-          effective_from: data.effectiveFrom,
-        })
-        .eq("id", draft.id);
-      if (error) throw new Error(error.message);
-      await audit(context as Ctx, data.schoolId, data.sectionKey, "config_draft_saved", `Updated draft for ${entry.section.name}`);
-      return { id: draft.id, version: draft.version };
-    }
-
-    const { data: created, error } = await supabase
-      .from("finance_config_sections")
-      .insert({
-        school_id: data.schoolId,
-        area_key: entry.area.key,
-        section_key: data.sectionKey,
-        version: nextVersion,
-        status: "draft",
-        payload: data.payload as NonNullable<Json>,
-        notes: data.notes,
-        effective_from: data.effectiveFrom,
-        created_by: context.userId,
-      })
-      .select("id, version")
-      .single();
+    const school = await resolveProvisionedSchool(supabase);
+    if (!school || school.id !== data.schoolId) throw new Error("Select your active school before editing finance settings.");
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: saved, error } = await supabaseAdmin.rpc("persist_finance_draft", {
+      _school_id: school.id, _area: entry.area.key, _section: data.sectionKey,
+      _payload: data.payload as NonNullable<Json>, _notes: data.notes, ... (data.effectiveFrom ? { _effective: data.effectiveFrom } : {}),
+      _new_version: data.newVersion, _expected_version: data.expectedVersion,
+      ... (data.expectedUpdatedAt ? { _expected_updated: data.expectedUpdatedAt } : {}), _actor: context.userId,
+    });
     if (error) throw new Error(error.message);
-    await audit(context as Ctx, data.schoolId, data.sectionKey, "config_version_created", `Created version ${nextVersion} of ${entry.section.name}`);
-    return created;
+    return saved as { id: string; version: number };
   });
 
 export const setFinanceSectionStatus = createServerFn({ method: "POST" })
@@ -233,40 +198,16 @@ export const setFinanceSectionStatus = createServerFn({ method: "POST" })
     if (rErr) throw new Error(rErr.message);
     if (!row) throw new Error("That configuration version no longer exists.");
 
+    const school = await resolveProvisionedSchool(supabase);
+    if (!school || row.school_id !== school.id) throw new Error("That configuration belongs to another school.");
     const from = row.status as ConfigStatus;
-    if (!STATUS_TRANSITIONS[from]?.includes(data.status)) {
-      throw new Error(`A ${from} version cannot move straight to ${data.status}.`);
-    }
-
-    if (data.status === "active") {
-      const { error: supErr } = await supabase
-        .from("finance_config_sections")
-        .update({ status: "superseded", effective_to: new Date().toISOString().slice(0, 10) })
-        .eq("school_id", row.school_id)
-        .eq("section_key", row.section_key)
-        .eq("status", "active");
-      if (supErr) throw new Error(supErr.message);
-    }
-
-    const patch: Record<string, unknown> = { status: data.status };
-    if (data.status === "approved") {
-      patch['approved_by'] = context.userId;
-      patch['approved_at'] = new Date().toISOString();
-    }
-    if (data.status === "active" && !row.effective_from) {
-      patch['effective_from'] = new Date().toISOString().slice(0, 10);
-    }
-
-    const { error } = await supabase.from("finance_config_sections").update(patch as never).eq("id", data.id);
+    if (from !== data.expectedStatus) throw new Error("These settings were changed by someone else. Reload and try again.");
+    if (!STATUS_TRANSITIONS[from]?.includes(data.status)) throw new Error(`A ${from} version cannot move straight to ${data.status}.`);
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { error } = await supabaseAdmin.rpc("persist_finance_status", {
+      _id: row.id, _school_id: school.id, _expected_status: from, _status: data.status, _actor: context.userId,
+    });
     if (error) throw new Error(error.message);
-
-    await audit(
-      context as Ctx,
-      row.school_id,
-      row.section_key,
-      `config_${data.status}`,
-      `Version ${row.version} moved from ${from} to ${data.status}`,
-    );
     return { ok: true };
   });
 
@@ -359,101 +300,3 @@ export const deleteFinanceConfigRow = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
-/**
- * Writes the platform starting point for a school: the categories, methods
- * and statuses that used to be hardcoded, plus the default settings
- * documents, activated straight away. Existing entries are never touched.
- */
-async function writeDefaults(ctx: Ctx, schoolId: string) {
-  const { supabase } = ctx;
-  const { data: school, error: sErr } = await supabase
-    .from("schools")
-    .select("id, currency, locale")
-    .eq("id", schoolId)
-    .maybeSingle();
-  if (sErr) throw new Error(sErr.message);
-  if (!school) throw new Error("That school no longer exists.");
-
-  const { data: existingItems } = await supabase
-    .from("finance_reference_items")
-    .select("list_key, code")
-    .eq("school_id", school.id);
-  const known = new Set((existingItems ?? []).map((i: any) => `${i.list_key}:${i.code}`));
-
-  const rows = Object.entries(DEFAULT_LISTS).flatMap(([listKey, items]) =>
-    items
-      .filter((i) => !known.has(`${listKey}:${i.code}`))
-      .map((i) => ({
-        school_id: school.id,
-        list_key: listKey,
-        code: i.code,
-        name: i.name,
-        sort_order: i.sort_order,
-      })),
-  );
-  if (rows.length > 0) {
-    const { error } = await supabase.from("finance_reference_items").insert(rows as never);
-    if (error) throw new Error(error.message);
-  }
-
-  const { data: existingSections } = await supabase
-    .from("finance_config_sections")
-    .select("section_key")
-    .eq("school_id", school.id);
-  const haveSection = new Set((existingSections ?? []).map((s: any) => s.section_key));
-
-  const sectionRows = FINANCE_AREAS.flatMap((area) =>
-    area.sections
-      .filter((s) => s.kind === "settings" && !haveSection.has(s.key))
-      .map((s) => ({ area, section: s, payload: defaultSettings(s.key, school) }))
-      .filter((x) => x.payload)
-      .map((x) => ({
-        school_id: school.id,
-        area_key: x.area.key,
-        section_key: x.section.key,
-        version: 1,
-        status: "active",
-        effective_from: new Date().toISOString().slice(0, 10),
-        payload: x.payload,
-        notes: "Seeded platform default.",
-        created_by: ctx.userId,
-      })),
-  );
-  if (sectionRows.length > 0) {
-    const { error } = await supabase.from("finance_config_sections").insert(sectionRows as never);
-    if (error) throw new Error(error.message);
-  }
-
-  await audit(ctx, school.id, "seed", "config_seeded", "Loaded platform financial defaults", {
-    items: rows.length,
-    sections: sectionRows.length,
-  });
-  return { items: rows.length, sections: sectionRows.length };
-}
-
-/**
- * Automatic loading: a school with no configuration at all gets the platform
- * defaults the first time a Super Admin opens any finance screen. Schools
- * that already have configuration are left alone, so deleted defaults stay
- * deleted.
- */
-async function autoSeedIfEmpty(ctx: Ctx, schoolId: string) {
-  const [{ count: itemCount }, { count: sectionCount }] = await Promise.all([
-    ctx.supabase.from("finance_reference_items").select("id", { count: "exact", head: true }).eq("school_id", schoolId),
-    ctx.supabase.from("finance_config_sections").select("id", { count: "exact", head: true }).eq("school_id", schoolId),
-  ]);
-  if ((itemCount ?? 0) > 0 || (sectionCount ?? 0) > 0) return false;
-  if (!(await isSuperAdmin(ctx.supabase, ctx.userId))) return false;
-  await writeDefaults(ctx, schoolId);
-  return true;
-}
-
-export const seedFinanceDefaults = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
-  .inputValidator((d: unknown) => schoolScope.parse(d))
-  .handler(async ({ data, context }) => {
-    await assertSuperAdmin(context.supabase, context.userId);
-    const { supabase } = context;
-
-    return writeDefaults(context as Ctx, data.schoolId);
-  });

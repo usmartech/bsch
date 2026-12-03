@@ -51,7 +51,6 @@ import {
   saveFinanceItem,
   saveFinanceRule,
   saveFinanceSection,
-  seedFinanceDefaults,
   setFinanceSectionStatus,
 } from "@/lib/finance-config.functions";
 
@@ -96,7 +95,6 @@ export function FinancialConfiguration({ owner = "financial-configuration" }: { 
   const AREAS = areasOwnedBy(owner);
   const copy = PAGE_COPY[owner];
   const load = useServerFn(getFinanceConfiguration);
-  const seed = useServerFn(seedFinanceDefaults);
   const { profile } = useSession();
   // Super admins manage configuration; school managers read it.
   const canEdit = profile?.role === "super_admin";
@@ -134,20 +132,6 @@ export function FinancialConfiguration({ owner = "financial-configuration" }: { 
   const selectArea = (a: AreaDef) => {
     setAreaKey(a.key);
     setSectionKey(a.sections[0]!.key);
-  };
-
-  const runSeed = async () => {
-    if (!schoolId) return;
-    setBusy(true);
-    try {
-      const r = await seed({ data: { schoolId } });
-      toast.success(`Loaded ${r.items} default entries and ${r.sections} default settings.`);
-      await refresh(schoolId);
-    } catch (e) {
-      toast.error((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
   };
 
   if (loading) {
@@ -198,11 +182,6 @@ export function FinancialConfiguration({ owner = "financial-configuration" }: { 
             {copy.intro}
             {canEdit ? "" : " You have read-only access."}
           </p>
-          {canEdit ? (
-            <Button variant="outline" onClick={runSeed} disabled={busy}>
-              <Sparkles className="mr-2 size-4" aria-hidden /> Load defaults
-            </Button>
-          ) : null}
         </div>
       </section>
 
@@ -334,7 +313,9 @@ function SectionShell({
   const move = async (id: string, status: ConfigStatus) => {
     setBusy(true);
     try {
-      await setStatus({ data: { id, status } });
+      const version = versions.find((v) => v.id === id);
+      if (!version) throw new Error("Reload configuration before changing its status.");
+      await setStatus({ data: { id, status, expectedStatus: version.status } });
       toast.success(`Moved to ${STATUS_LABEL[status].toLowerCase()}.`);
       await onChanged();
     } catch (e) {
@@ -545,6 +526,8 @@ function SettingsSection({
           notes,
           effectiveFrom: effectiveFrom || null,
           newVersion,
+          expectedVersion: Math.max(0, ...versions.map((v) => v.version)),
+          expectedUpdatedAt: current?.status === "draft" ? current.updated_at : null,
         },
       });
       toast.success(newVersion ? "New version created." : "Draft saved.");

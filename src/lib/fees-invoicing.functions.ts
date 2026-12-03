@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { assertAdmin, logAudit } from "@/lib/admin.server";
+import { assertAdmin, getRoles, logAudit } from "@/lib/admin.server";
 import { resolveProvisionedSchool } from "@/lib/school.server";
 import { assertPeriodOpen, calendarPeriodEnd, loadCalendar } from "@/lib/academic-calendar.server";
 import { parseCalendar, currentPeriod, writeBlockReason } from "@/lib/academic-calendar";
@@ -44,7 +44,7 @@ export const getFeesInvoicingOverview = createServerFn({ method: "GET" })
             .order("created_at", { ascending: false })
             .limit(50)
         : Promise.resolve({ data: [], error: null }),
-      supabase.from("profiles").select("role").eq("id", context.userId).single(),
+      getRoles(supabase, context.userId),
     ]);
 
     const failure = studentsRes.error ?? classesRes.error ?? feesRes.error ?? runsRes.error;
@@ -92,7 +92,7 @@ export const getFeesInvoicingOverview = createServerFn({ method: "GET" })
       classes: classesRes.data ?? [],
       fees: feesRes.data ?? [],
       billingRuns: runsRes.data ?? [],
-      userRole: userRes.data?.role ?? "school_manager",
+      userRole: userRes.includes("super_admin") ? "super_admin" : "school_manager",
     };
   });
 
@@ -159,6 +159,7 @@ export const executeBillingRun = createServerFn({ method: "POST" })
       throw new Error("No students match the specified scope for billing run.");
     }
 
+    await assertPeriodOpen(supabase, { period: data.period, ...(data.dueDate ? { date: data.dueDate } : {}) });
     const defaultDueDate = data.dueDate || (await calendarPeriodEnd(supabase, data.period)) || null;
 
     let totalBilled = 0;
@@ -195,36 +196,14 @@ export const executeBillingRun = createServerFn({ method: "POST" })
       }
     }
 
-    if (feeInserts.length > 0) {
-      const { error: insErr } = await supabase.from("student_fees").insert(feeInserts);
-      if (insErr) throw new Error(insErr.message);
-    }
-
-    // Log the billing run record
-    const { error: runErr } = await supabase.from("finance_billing_runs").insert({
-      school_id: school.id,
-      academic_year: data.academicYear,
-      period: data.period,
-      target_scope: data.targetScope,
-      target_value: data.targetValue || null,
-      student_count: studentsBilledCount,
-      total_amount_billed: totalBilled,
-      created_by: context.userId,
-      notes: data.notes || `Batch billing run for ${studentsBilledCount} students`,
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: result, error } = await supabaseAdmin.rpc("persist_billing_run", {
+      _school_id: school.id, _year: data.academicYear, _period: data.period, _scope: data.targetScope,
+      _target: data.targetScope === "all" ? "" : data.targetValue.trim().toLowerCase(),
+      _fees: feeInserts, _notes: data.notes, _actor: context.userId,
     });
-    if (runErr) throw new Error(runErr.message);
-
-    await logAudit(supabase, context.userId, {
-      action: "billing_run_executed",
-      description: `Executed billing run for ${data.period} (${data.targetScope})`,
-      details: { student_count: studentsBilledCount, total_billed: totalBilled },
-    });
-
-    return {
-      success: true,
-      studentsBilled: studentsBilledCount,
-      totalBilled,
-    };
+    if (error) throw new Error(error.message);
+    return result as { success: boolean; studentsBilled: number; totalBilled: number; replayed: boolean };
   });
 
 /** Records a payment on a student fee record and optionally posts to income. */
@@ -235,6 +214,8 @@ export const recordFeePayment = createServerFn({ method: "POST" })
     await assertAdmin(context.supabase, context.userId);
     const { supabase } = context;
 
+    await assertPeriodOpen(supabase, { date: data.entryDate });
+
     // Fetch existing fee record
     const { data: fee, error: fetchErr } = await supabase
       .from("student_fees")
@@ -244,6 +225,7 @@ export const recordFeePayment = createServerFn({ method: "POST" })
 
     if (fetchErr || !fee) throw new Error("Student fee record not found.");
 
+    await assertPeriodOpen(supabase, { period: fee.term });
     const existingPaid = Number(fee.amount_paid ?? 0);
     const newTotalPaid = existingPaid + data.amountPaid;
     const amountDue = Number(fee.amount_due ?? 0);
@@ -308,6 +290,7 @@ export const applyFeeAdjustment = createServerFn({ method: "POST" })
 
     if (fetchErr || !fee) throw new Error("Student fee record not found.");
 
+    await assertPeriodOpen(supabase, { period: fee.term });
     let currentDue = Number(fee.amount_due ?? 0);
     let nextDue = currentDue;
 

@@ -72,7 +72,6 @@ import {
   createInterventionPlan,
   updateInterventionPlan,
   addInterventionNote,
-  updatePerformanceRiskRules,
 } from "@/lib/performance-tracker.functions";
 import {
   INTERVENTION_STRATEGIES,
@@ -106,7 +105,6 @@ export function PerformanceTrackerManagement() {
   // Modals
   const [createInterventionOpen, setCreateInterventionOpen] = useState(false);
   const [targetStudentRisk, setTargetStudentRisk] = useState<any>(null);
-  const [riskRulesOpen, setRiskRulesOpen] = useState(false);
   const [noteContent, setNoteContent] = useState("");
 
   // Create Intervention Form
@@ -117,15 +115,6 @@ export function PerformanceTrackerManagement() {
     startDate: new Date().toISOString().slice(0, 10),
     reviewDate: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
     targetOutcome: "Achieve >= 60% overall score",
-  });
-
-  // Risk Rules Config Form
-  const [riskRulesForm, setRiskRulesForm] = useState({
-    academicMinScore: 50,
-    attendanceMinPercent: 75,
-    engagementMaxMissing: 20,
-    progressMaxDecline: 10,
-    smallGroupDisclosureLimit: 3,
   });
 
   const loadData = async () => {
@@ -142,9 +131,6 @@ export function PerformanceTrackerManagement() {
       setCrossData(cr);
       setAtRiskData(rsk);
 
-      if (rsk?.riskRules) {
-        setRiskRulesForm(rsk.riskRules);
-      }
     } catch (err: any) {
       toast.error(err?.message || "Failed to load performance tracker data.");
     } finally {
@@ -223,17 +209,6 @@ export function PerformanceTrackerManagement() {
       if (selectedStudentId) loadStudentProfile(selectedStudentId);
     } catch (err: any) {
       toast.error("Failed to add note.");
-    }
-  };
-
-  const handleSaveRiskRules = async () => {
-    try {
-      await updatePerformanceRiskRules({ data: riskRulesForm });
-      toast.success("Risk detection rules updated.");
-      setRiskRulesOpen(false);
-      loadData();
-    } catch (err: any) {
-      toast.error(err?.message || "Failed to update risk rules.");
     }
   };
 
@@ -883,11 +858,7 @@ export function PerformanceTrackerManagement() {
                 </p>
               </div>
             </div>
-            {overviewData?.isAdmin && (
-              <Button size="sm" variant="outline" onClick={() => setRiskRulesOpen(true)}>
-                Edit Thresholds
-              </Button>
-            )}
+
           </div>
 
           {/* At-Risk Students Directory */}
@@ -1246,89 +1217,7 @@ export function PerformanceTrackerManagement() {
         </DialogContent>
       </Dialog>
 
-      {/* MODAL 2: RISK RULES CONFIGURATION */}
-      <Dialog open={riskRulesOpen} onOpenChange={setRiskRulesOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>Configure Performance Risk Rules</DialogTitle>
-            <DialogDescription>
-              Set platform-wide threshold rules for automatic at-risk student detection.
-            </DialogDescription>
-          </DialogHeader>
 
-          <div className="space-y-4 py-2 text-sm">
-            <div>
-              <Label>Academic Pass / Proficiency Minimum Score (%)</Label>
-              <Input
-                type="number"
-                className="mt-1"
-                value={riskRulesForm.academicMinScore}
-                onChange={(e) =>
-                  setRiskRulesForm((f) => ({ ...f, academicMinScore: Number(e.target.value) }))
-                }
-              />
-            </div>
-
-            <div>
-              <Label>Minimum Expected Attendance Rate (%)</Label>
-              <Input
-                type="number"
-                className="mt-1"
-                value={riskRulesForm.attendanceMinPercent}
-                onChange={(e) =>
-                  setRiskRulesForm((f) => ({ ...f, attendanceMinPercent: Number(e.target.value) }))
-                }
-              />
-            </div>
-
-            <div>
-              <Label>Maximum Allowable Missing Tasks (%)</Label>
-              <Input
-                type="number"
-                className="mt-1"
-                value={riskRulesForm.engagementMaxMissing}
-                onChange={(e) =>
-                  setRiskRulesForm((f) => ({ ...f, engagementMaxMissing: Number(e.target.value) }))
-                }
-              />
-            </div>
-
-            <div>
-              <Label>Max Allowable Performance Decline (%)</Label>
-              <Input
-                type="number"
-                className="mt-1"
-                value={riskRulesForm.progressMaxDecline}
-                onChange={(e) =>
-                  setRiskRulesForm((f) => ({ ...f, progressMaxDecline: Number(e.target.value) }))
-                }
-              />
-            </div>
-
-            <div>
-              <Label>Gender Privacy Small-Group Disclosure Limit</Label>
-              <Input
-                type="number"
-                className="mt-1"
-                value={riskRulesForm.smallGroupDisclosureLimit}
-                onChange={(e) =>
-                  setRiskRulesForm((f) => ({ ...f, smallGroupDisclosureLimit: Number(e.target.value) }))
-                }
-              />
-              <p className="text-xs text-muted-foreground mt-1">
-                Aggregated statistics for groups with fewer students than this limit will be masked.
-              </p>
-            </div>
-          </div>
-
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setRiskRulesOpen(false)}>
-              Cancel
-            </Button>
-            <Button onClick={handleSaveRiskRules}>Save Rules</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }

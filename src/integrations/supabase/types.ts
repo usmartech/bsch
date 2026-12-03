@@ -3488,6 +3488,7 @@ export type Database = {
           admission_id: string
           amount_due: number
           amount_paid: number
+          billing_run_id: string | null
           created_at: string
           due_date: string | null
           id: string
@@ -3501,6 +3502,7 @@ export type Database = {
           admission_id: string
           amount_due?: number
           amount_paid?: number
+          billing_run_id?: string | null
           created_at?: string
           due_date?: string | null
           id?: string
@@ -3513,6 +3515,7 @@ export type Database = {
           admission_id?: string
           amount_due?: number
           amount_paid?: number
+          billing_run_id?: string | null
           created_at?: string
           due_date?: string | null
           id?: string
@@ -3527,6 +3530,13 @@ export type Database = {
             columns: ["admission_id"]
             isOneToOne: false
             referencedRelation: "admissions"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "student_fees_billing_run_id_fkey"
+            columns: ["billing_run_id"]
+            isOneToOne: false
+            referencedRelation: "finance_billing_runs"
             referencedColumns: ["id"]
           },
           {
@@ -3894,6 +3904,19 @@ export type Database = {
         }[]
       }
       next_generated_number: { Args: { _kind: string }; Returns: string }
+      persist_billing_run: {
+        Args: {
+          _actor: string
+          _fees: Json
+          _notes: string
+          _period: string
+          _school_id: string
+          _scope: string
+          _target: string
+          _year: string
+        }
+        Returns: Json
+      }
       persist_exam_result: {
         Args: {
           _answers: Json
@@ -3905,6 +3928,41 @@ export type Database = {
           _submission_id: string
         }
         Returns: undefined
+      }
+      persist_finance_draft: {
+        Args: {
+          _actor: string
+          _area: string
+          _effective: string
+          _expected_updated: string
+          _expected_version: number
+          _new_version: boolean
+          _notes: string
+          _payload: Json
+          _school_id: string
+          _section: string
+        }
+        Returns: Json
+      }
+      persist_finance_status: {
+        Args: {
+          _actor: string
+          _expected_status: string
+          _id: string
+          _school_id: string
+          _status: string
+        }
+        Returns: undefined
+      }
+      persist_library_loan: {
+        Args: {
+          _action: string
+          _actor: string
+          _max_loans?: number
+          _payload: Json
+          _school_id: string
+        }
+        Returns: Json
       }
       resolve_school_context: {
         Args: Record<PropertyKey, never>

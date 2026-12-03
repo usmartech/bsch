@@ -9,7 +9,7 @@ import { z } from "zod";
 
 export const RULES_FEATURE_KEY = "__academic_rules";
 
-export const RULE_SECTIONS = ["assessment", "attendance", "timetable", "reportCard"] as const;
+export const RULE_SECTIONS = ["assessment", "attendance", "timetable", "reportCard", "performance"] as const;
 export type RuleSection = (typeof RULE_SECTIONS)[number];
 
 export const SECTION_LABEL: Record<RuleSection, { title: string; summary: string; modules: string[] }> = {
@@ -17,6 +17,7 @@ export const SECTION_LABEL: Record<RuleSection, { title: string; summary: string
   attendance: { title: "Attendance rules", summary: "Register cut-offs, late entries and absence thresholds.", modules: ["attendance"] },
   timetable: { title: "Timetable rules", summary: "School day, lesson lengths and breaks.", modules: ["timetable"] },
   reportCard: { title: "Report card rules", summary: "What report cards show and promotion marks.", modules: ["termly-reports", "performance-tracker"] },
+  performance: { title: "Student support rules", summary: "Risk thresholds and intervention policy.", modules: ["performance-tracker"] },
 };
 
 const ruleSchema = z.object({
@@ -64,6 +65,8 @@ export const rulesSchema = z
     attendance: z.array(ruleSchema).max(30),
     timetable: z.array(ruleSchema).max(30),
     reportCard: z.array(ruleSchema).max(30),
+    performance: z.array(ruleSchema).max(30).default([]),
+    interventionStrategies: z.array(z.string().trim().min(1).max(160)).max(60).default([]),
     /** Optimistic-concurrency version; bumped by the server on every save. */
     version: z.number().int().min(0).default(0),
   })
@@ -119,6 +122,13 @@ export const DEFAULT_RULES: Record<RuleSection, AcademicRule[]> = {
     { key: "show-bill", label: "Show fee bill", value: true },
     { key: "promotion-mark", label: "Promotion average", value: 50, unit: "%" },
   ],
+  performance: [
+    { key: "academic-min-score", label: "Minimum academic proficiency", value: 50, unit: "%" },
+    { key: "attendance-min-percent", label: "Minimum attendance", value: 75, unit: "%" },
+    { key: "engagement-max-missing", label: "Maximum missing assignments", value: 20, unit: "%" },
+    { key: "progress-max-decline", label: "Maximum performance decline", value: 10, unit: "%" },
+    { key: "small-group-disclosure-limit", label: "Minimum group size for statistics", value: 3 },
+  ],
 };
 
 export function defaultRules(): AcademicRules {
@@ -129,6 +139,8 @@ export function defaultRules(): AcademicRules {
     attendance: DEFAULT_RULES.attendance.map((r) => ({ ...r })),
     timetable: DEFAULT_RULES.timetable.map((r) => ({ ...r })),
     reportCard: DEFAULT_RULES.reportCard.map((r) => ({ ...r })),
+    performance: DEFAULT_RULES.performance.map((r) => ({ ...r })),
+    interventionStrategies: ["Targeted remedial lessons", "Small-group instruction", "Individual tutoring", "Additional practice assignments", "Revision exercises", "Attendance follow-up", "Parent or guardian engagement", "Peer-supported learning", "Referral to authorized student-support personnel"],
     version: 0,
   };
 }

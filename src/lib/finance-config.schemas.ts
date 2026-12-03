@@ -23,11 +23,14 @@ export const saveSectionSchema = z.object({
   effectiveFrom: optionalDate,
   /** Keep editing the current draft, or start a new version from it. */
   newVersion: z.boolean().default(false),
+  expectedVersion: z.number().int().min(0),
+  expectedUpdatedAt: z.string().datetime({ offset: true }).nullable().optional(),
 });
 
 export const sectionStatusSchema = z.object({
   id: z.string().uuid(),
   status: z.enum(CONFIG_STATUSES),
+  expectedStatus: z.enum(CONFIG_STATUSES),
 });
 
 export const referenceItemSchema = z.object({

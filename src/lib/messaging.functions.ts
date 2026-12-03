@@ -1,14 +1,40 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { resolveProvisionedSchool } from "@/lib/school.server";
-import { OPS_FEATURE_KEY } from "@/lib/operations-rules";
-import { extractMessagingPolicies, validateMessageLength } from "./messaging";
+import { loadOpsRules } from "@/lib/operations-rules.server";
+import { getRoles, assertStaffOrAdmin } from "@/lib/admin.server";
+import { loadLearnerRecords } from "@/lib/learning-access.server";
+import { loadTeachingScope } from "@/lib/teaching.server";
+import { assertPeriodOpen } from "@/lib/academic-calendar.server";
+import { assertAnnouncementPolicy, extractMessagingPolicies, validateMessageLength, isAnnouncementActive, isUserInAnnouncementAudience } from "./messaging";
 import {
   announcementSchema,
   createConversationSchema,
   sendDirectMessageSchema,
 } from "./messaging.schemas";
 import { z } from "zod";
+
+async function assertParticipant(supabase: any, userId: string, conversationId: string) {
+  const school = await resolveProvisionedSchool(supabase);
+  if (!school) throw new Error("School context unavailable.");
+  const { data, error } = await supabase.from("messaging_conversation_participants").select("user_id")
+    .eq("school_id", school.id).eq("conversation_id", conversationId).eq("user_id", userId).maybeSingle();
+  if (error || !data) throw new Error("Only conversation participants can access this thread.");
+}
+
+async function announcementAccess(supabase: any, userId: string) {
+  const roles = await getRoles(supabase, userId);
+  const scope = await loadTeachingScope(supabase, userId);
+  const learners = await loadLearnerRecords(supabase, userId);
+  const names = [...scope.classes, ...learners.map((l) => l.class_admitted)];
+  const { data: classes, error } = await supabase.from("school_classes").select("id, name").in("name", names);
+  if (error) throw new Error("Could not verify announcement class scope.");
+  const ids: (string | null)[] = [null, ...(classes ?? []).map((c: any) => c.id)];
+  const policies = extractMessagingPolicies(await loadOpsRules(supabase));
+  return (announcement: any) => scope.isAdmin || (announcement.status === "published" &&
+    isAnnouncementActive(announcement.publish_at, announcement.expire_at, policies.announcementVisibilityDays) &&
+    roles.some((role) => ids.some((id) => isUserInAnnouncementAudience(role, id, announcement))));
+}
 
 // ----------------------------------------------------------------------
 // CONFIGURATION & RULES
@@ -25,19 +51,18 @@ export const getMessagingConfigAndRules = createServerFn({ method: "GET" })
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
 
-    const [{ data: tenantSettings }, { data: schoolClasses }] = await Promise.all([
-      supabase.from("tenant_settings").select("features").maybeSingle(),
+    const [opsRules, { data: schoolClasses }] = await Promise.all([
+      loadOpsRules(supabase),
       supabase.from("school_classes").select("id, name, code, level_code").order("name"),
     ]);
 
-    const opsRaw = (tenantSettings?.features as Record<string, unknown> | null)?.[OPS_FEATURE_KEY] ?? null;
-    const policies = extractMessagingPolicies(opsRaw);
+    const policies = extractMessagingPolicies(opsRules);
 
     return {
       policies,
       profile: {
         id: profile.id,
-        role: profile.role,
+        role: (await getRoles(supabase, userId))[0] ?? "",
         fullName: profile.full_name || profile.email,
         email: profile.email,
       },
@@ -73,7 +98,8 @@ export const getAnnouncements = createServerFn({ method: "GET" })
 
     if (error) throw new Error(`Failed to load announcements: ${error.message}`);
 
-    const formatted = (data || []).map((ann: any) => {
+    const canView = await announcementAccess(supabase, userId);
+    const formatted = (data || []).filter(canView).map((ann: any) => {
       const reads = ann.messaging_announcement_reads || [];
       const userHasRead = reads.some((r: any) => r.user_id === profile.id);
       return {
@@ -97,16 +123,18 @@ export const upsertAnnouncement = createServerFn({ method: "POST" })
       .eq("id", userId)
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
-    if (
-      profile.role !== "super_admin" &&
-      profile.role !== "school_manager" &&
-      profile.role !== "staff"
-    ) {
-      throw new Error("Unauthorized to create or edit announcements.");
-    }
+    await assertStaffOrAdmin(supabase, userId);
 
     const school = await resolveProvisionedSchool(supabase);
 
+    const policies = extractMessagingPolicies(await loadOpsRules(supabase));
+    assertAnnouncementPolicy(data, policies);
+    await assertPeriodOpen(supabase, { date: data.publishAt });
+    if (data.targetClassId) {
+      const scope = await loadTeachingScope(supabase, userId);
+      const { data: target, error } = await supabase.from("school_classes").select("name").eq("id", data.targetClassId).eq("school_id", school?.id ?? "").single();
+      if (error || !target || (!scope.isAdmin && !scope.classes.includes(target.name))) throw new Error("That class is outside your announcement scope.");
+    }
     const payload = {
       title: data.title,
       summary: data.summary,
@@ -157,13 +185,7 @@ export const deleteAnnouncement = createServerFn({ method: "POST" })
       .eq("id", userId)
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
-    if (
-      profile.role !== "super_admin" &&
-      profile.role !== "school_manager" &&
-      profile.role !== "staff"
-    ) {
-      throw new Error("Unauthorized to delete announcements.");
-    }
+    await assertStaffOrAdmin(supabase, userId);
 
     const { error } = await supabase.from("messaging_announcements").delete().eq("id", data.id);
     if (error) throw new Error(error.message);
@@ -182,6 +204,8 @@ export const markAnnouncementRead = createServerFn({ method: "POST" })
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
 
+    const { data: announcement, error: readError } = await supabase.from("messaging_announcements").select("*").eq("id", data.announcementId).maybeSingle();
+    if (readError || !announcement || !(await announcementAccess(supabase, userId))(announcement)) throw new Error("Announcement is not available to your account.");
     const { error } = await supabase.from("messaging_announcement_reads").upsert(
       {
         announcement_id: data.announcementId,
@@ -273,6 +297,7 @@ export const getDirectMessages = createServerFn({ method: "GET" })
   .handler(async ({ context, data }) => {
     const { supabase } = context;
 
+    await assertParticipant(supabase, context.userId, data.conversationId);
     const { data: messages, error } = await supabase
       .from("messaging_direct_messages")
       .select(
@@ -301,13 +326,7 @@ export const startConversation = createServerFn({ method: "POST" })
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
 
     // Enforce Operations Configuration rule for direct messages
-    const { data: tenantSettings } = await supabase
-      .from("tenant_settings")
-      .select("features")
-      .maybeSingle();
-
-    const opsRaw = (tenantSettings?.features as Record<string, unknown> | null)?.[OPS_FEATURE_KEY] ?? null;
-    const policies = extractMessagingPolicies(opsRaw);
+    const policies = extractMessagingPolicies(await loadOpsRules(supabase));
 
     if (!policies.directMessagesEnabled) {
       throw new Error("Direct messaging is currently disabled by Operations Configuration policy.");
@@ -315,6 +334,11 @@ export const startConversation = createServerFn({ method: "POST" })
 
     const allUserIds = Array.from(new Set([profile.id, ...data.participantUserIds]));
 
+    const schoolContext = await resolveProvisionedSchool(supabase);
+    if (!schoolContext) throw new Error("School context unavailable.");
+    const { data: recipients, error: recipientError } = await supabase.from("profiles").select("id")
+      .eq("school_id", schoolContext.id).eq("status", "active").in("id", allUserIds);
+    if (recipientError || recipients?.length !== allUserIds.length) throw new Error("Every participant must be an active member of your school.");
     // Check for existing 1-on-1 thread deduplication when not creating an explicit group
     if (!data.isGroup && allUserIds.length === 2) {
       const recipientId = allUserIds.find((id) => id !== profile.id);
@@ -394,13 +418,7 @@ export const sendDirectMessage = createServerFn({ method: "POST" })
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
 
     // Load tenant rules to check direct-messages toggle & max-length limit
-    const { data: tenantSettings } = await supabase
-      .from("tenant_settings")
-      .select("features")
-      .maybeSingle();
-
-    const opsRaw = (tenantSettings?.features as Record<string, unknown> | null)?.[OPS_FEATURE_KEY] ?? null;
-    const policies = extractMessagingPolicies(opsRaw);
+    const policies = extractMessagingPolicies(await loadOpsRules(supabase));
 
     if (!policies.directMessagesEnabled) {
       throw new Error("Direct messaging is currently disabled by Operations Configuration policy.");
@@ -411,6 +429,7 @@ export const sendDirectMessage = createServerFn({ method: "POST" })
       throw new Error(lengthCheck.error || "Message content length is invalid.");
     }
 
+    await assertParticipant(supabase, userId, data.conversationId);
     // Insert message
     const { data: msg, error: msgErr } = await supabase
       .from("messaging_direct_messages")
@@ -460,6 +479,7 @@ export const markConversationRead = createServerFn({ method: "POST" })
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
 
+    await assertParticipant(supabase, userId, data.conversationId);
     const { error } = await supabase
       .from("messaging_conversation_participants")
       .update({ last_read_at: new Date().toISOString() })
@@ -485,10 +505,14 @@ export const getEligibleRecipients = createServerFn({ method: "GET" })
       .single();
     if (profileError || !profile) throw new Error("Unable to load caller profile.");
 
+    const school = await resolveProvisionedSchool(supabase);
+    if (!school) throw new Error("School context unavailable.");
     const { data: profiles, error } = await supabase
       .from("profiles")
       .select("id, full_name, email, role")
       .neq("id", profile.id)
+      .eq("school_id", school.id)
+      .eq("status", "active")
       .order("full_name", { ascending: true })
       .limit(100);
 
