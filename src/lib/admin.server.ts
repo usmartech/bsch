@@ -34,6 +34,15 @@ export async function assertAdmin(supabase: SupabaseClient, userId: string) {
   }
 }
 
+/** Shared operational staff gate; protected role rows are the sole authority. */
+export async function isStaffOrAdmin(supabase: SupabaseClient, userId: string) {
+  return (await getRoles(supabase, userId)).some((role) => ADMIN_ROLES.has(role) || role === "staff");
+}
+
+export async function assertStaffOrAdmin(supabase: SupabaseClient, userId: string) {
+  if (!(await isStaffOrAdmin(supabase, userId))) throw new Error("Staff or administrator access required.");
+}
+
 export async function assertSuperAdmin(supabase: SupabaseClient, userId: string) {
   if (!(await isSuperAdmin(supabase, userId))) {
     throw new Error("Forbidden: Super Admin access required.");

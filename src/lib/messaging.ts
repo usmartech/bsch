@@ -23,8 +23,8 @@ export function extractMessagingPolicies(opsRulesRaw: unknown): MessagingPolicie
 
   return {
     directMessagesEnabled: typeof directMsgsVal === "boolean" ? directMsgsVal : true,
-    maxMessageLength: typeof maxLenVal === "number" ? Math.max(10, maxLenVal) : 2000,
-    announcementVisibilityDays: typeof visibilityVal === "number" ? Math.max(1, visibilityVal) : 30,
+    maxMessageLength: typeof maxLenVal === "number" ? maxLenVal : Number.MAX_SAFE_INTEGER,
+    announcementVisibilityDays: typeof visibilityVal === "number" ? visibilityVal : Number.MAX_SAFE_INTEGER,
     configuredChannels: opsList(rules, "messagingChannels"),
     configuredAudiences: opsList(rules, "audiences"),
   };
@@ -64,11 +64,23 @@ export function isAnnouncementActive(
     if (!isNaN(exp.getTime()) && exp <= now) return false;
   } else {
     // If no explicit expire date is set, apply default visibility days limit from Operations Configuration
-    const autoExpire = new Date(pub.getTime() + visibilityDays * 24 * 60 * 60 * 1000);
-    if (autoExpire <= now) return false;
+    if ((now.getTime() - pub.getTime()) / 86400000 >= visibilityDays) return false;
   }
 
   return true;
+}
+
+/** Reject channels and audiences removed from the school's operations lists. */
+export function assertAnnouncementPolicy(
+  announcement: { channels: string[]; audience: string; content: string },
+  policies: MessagingPolicies,
+) {
+  if (!policies.configuredAudiences.includes(announcement.audience)) throw new Error("That announcement audience is not configured.");
+  if (!announcement.channels.length || announcement.channels.some((channel) => !policies.configuredChannels.includes(channel))) {
+    throw new Error("Use only the configured messaging channels.");
+  }
+  const result = validateMessageLength(announcement.content, policies.maxMessageLength);
+  if (!result.valid) throw new Error(result.error);
 }
 
 /** Determines if a user role/class matches an announcement target audience. */

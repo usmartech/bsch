@@ -6,6 +6,17 @@ import {
   type ArticleInput,
   type MediaGalleryInput,
 } from "./publicity.schemas";
+import { opsValue, type OpsRules } from "./operations-rules";
+
+export function assertBannerPolicy(slides: unknown[], rules: OpsRules) {
+  const maximum = opsValue(rules, "publicity", "max-banner-slides");
+  if (typeof maximum === "number" && slides.length > maximum) throw new Error(`Banners allow at most ${maximum} slides.`);
+}
+
+export function isNoticeWithinRetention(publishAt: string, rules: OpsRules, now = new Date()) {
+  const days = opsValue(rules, "publicity", "notice-retention-days");
+  return typeof days !== "number" || (now.getTime() - new Date(publishAt).getTime()) / 86400000 < days;
+}
 
 export interface NoticeBadgeMeta {
   label: string;

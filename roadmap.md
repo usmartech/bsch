@@ -12,5 +12,9 @@
 - [x] Audit module dependencies, central settings, authorization and live database policies; record baseline.
 - [x] Foundation: school memberships, school-scoped roles, restrictive tenant boundaries, same-school link checks, atomic config saves, membership-based school resolver, profile-role fallback removed.
 - [x] Module integration: canonical student/guardian links in assignments, exams, lessons and regrades (replace name/phone/email matching); exam answer/attempt ownership; timetable period bypass.
-- [ ] Module integration: library server-side loan/renewal policy, messaging channel/audience checks, publicity retention/banner limits, finance save/activation atomicity and billing idempotency.
+- [ ] Library: authoritative borrowers, configured loan/renewal limits and atomic inventory changes.
+- [ ] Messaging: central roles, configured channels/audiences, participant and recipient checks.
+- [ ] Publicity: central roles, configured retention/banner limits on saves and public reads.
+- [ ] Finance: atomic version saves/activation/audit and idempotent billing.
+- [ ] Review the outstanding database-function warnings and leaked-password setting.
 - [ ] Signed-in workflow verification (not available: external database blocks preview sign-in).

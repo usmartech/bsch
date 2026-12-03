@@ -19,10 +19,10 @@ export function getLibraryPolicies(opsRules: OpsRules): LibraryPolicies {
   const finePerDayVal = opsValue(opsRules, "library", "fine-per-day");
 
   return {
-    loanDays: typeof loanDaysVal === "number" ? loanDaysVal : 14,
-    maxLoans: typeof maxLoansVal === "number" ? maxLoansVal : 3,
-    renewals: typeof renewalsVal === "number" ? renewalsVal : 1,
-    finePerDay: typeof finePerDayVal === "number" ? finePerDayVal : 1,
+    loanDays: typeof loanDaysVal === "number" ? loanDaysVal : 0,
+    maxLoans: typeof maxLoansVal === "number" ? maxLoansVal : Number.MAX_SAFE_INTEGER,
+    renewals: typeof renewalsVal === "number" ? renewalsVal : Number.MAX_SAFE_INTEGER,
+    finePerDay: typeof finePerDayVal === "number" ? finePerDayVal : 0,
   };
 }
 
