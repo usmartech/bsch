@@ -3931,12 +3931,12 @@ export type Database = {
       }
       persist_finance_draft: {
         Args: {
-          _actor: string
+          _actor?: string
           _area: string
-          _effective: string
-          _expected_updated: string
-          _expected_version: number
-          _new_version: boolean
+          _effective?: string
+          _expected_updated?: string
+          _expected_version?: number
+          _new_version?: boolean
           _notes: string
           _payload: Json
           _school_id: string

@@ -1,7 +1,12 @@
 import { createServerFn } from "@tanstack/react-start";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Database } from "@/integrations/supabase/types";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { RULES_FEATURE_KEY, parseRules } from "@/lib/academic-rules";
 import { loadTeachingScope } from "@/lib/teaching.server";
+import { loadLearnerRecords } from "@/lib/learning-access.server";
+import { readSchoolSettings } from "@/lib/school.server";
+import { assertPeriodOpen, loadRules } from "@/lib/academic-calendar.server";
 import {
   broadsheetQuerySchema,
   studentTranscriptQuerySchema,
@@ -14,6 +19,81 @@ import {
   StudentScoreRecord,
 } from "./results";
 
+async function loadResultMatrix(supabase: SupabaseClient<Database>, term: string, className: string, admissionIds: string[]) {
+    // Fetch class students, active subjects for this class, and score records
+    const [studentsRes, subjectsRes, scoresRes, pubRes, settingsRes] = await Promise.all([
+      supabase
+        .from("admissions")
+        .select("id, student_name, admission_number, class_admitted")
+        .eq("class_admitted", className)
+        .in("id", admissionIds)
+        .order("student_name"),
+      supabase.from("subjects").select("name").eq("active", true),
+      supabase
+        .from("student_assessments")
+        .select("admission_id, subject, assessment_type, score, out_of")
+        .eq("class_name", className)
+        .in("admission_id", admissionIds)
+        .eq("term", term),
+      supabase
+        .from("result_publications")
+        .select("status, withheld_student_ids")
+        .eq("term", term)
+        .eq("class_name", className)
+        .maybeSingle(),
+      readSchoolSettings(supabase).then((data) => ({ data })),
+    ]);
+
+    if (studentsRes.error) throw new Error(studentsRes.error.message);
+    if (subjectsRes.error) throw new Error(subjectsRes.error.message);
+    if (scoresRes.error) throw new Error(scoresRes.error.message);
+
+    const rules = parseRules((settingsRes.data?.features as Record<string, unknown> | null)?.[RULES_FEATURE_KEY]);
+
+    // Extract subjects recorded in scores as well as subjects defined in subject master list
+    const subjectsSet = new Set<string>();
+    (subjectsRes.data ?? []).forEach((s) => subjectsSet.add(s.name));
+    (scoresRes.data ?? []).forEach((s) => subjectsSet.add(s.subject));
+    const subjectList = [...subjectsSet].sort();
+
+    // Transform scores into StudentScoreRecord format
+    const studentMap = new Map((studentsRes.data ?? []).map((s) => [s.id, s]));
+    const scores: StudentScoreRecord[] = (scoresRes.data ?? [])
+      .map((sc) => {
+        const student = studentMap.get(sc.admission_id);
+        if (!student) return null;
+        return {
+          admissionId: sc.admission_id,
+          studentName: student.student_name,
+          admissionNumber: student.admission_number,
+          subject: sc.subject,
+          assessmentType: sc.assessment_type,
+          score: Number(sc.score),
+          outOf: Number(sc.out_of || 100),
+        };
+      })
+      .filter((s): s is StudentScoreRecord => s !== null);
+
+    const publication = pubRes.data
+      ? {
+          status: pubRes.data.status as any,
+          withheldStudentIds: (pubRes.data.withheld_student_ids as string[]) ?? [],
+        }
+      : null;
+
+    const broadsheet = calculateBroadsheetMatrix(
+      term,
+      className,
+      studentsRes.data ?? [],
+      subjectList,
+      scores,
+      rules,
+      publication,
+    );
+
+    return broadsheet;
+}
+
 /**
  * Retrieves the publication state and student withholding list for a class and term.
  */
@@ -22,6 +102,8 @@ export const getResultsPublicationStatus = createServerFn({ method: "GET" })
   .inputValidator((d: unknown) => broadsheetQuerySchema.parse(d))
   .handler(async ({ data, context }) => {
     const { supabase } = context;
+    const scope = await loadTeachingScope(supabase, context.userId);
+    if (!scope.isAdmin && (scope.role !== "staff" || !scope.classes.includes(data.className))) throw new Error("Results publication details are restricted to assigned staff.");
     const { data: pub, error } = await supabase
       .from("result_publications")
       .select("status, withheld_student_ids, published_at, notes")
@@ -60,6 +142,7 @@ export const updateResultPublication = createServerFn({ method: "POST" })
       }
     }
 
+    await assertPeriodOpen(supabase, { period: data.term });
     const payload = {
       term: data.term,
       class_name: data.className,
@@ -102,79 +185,9 @@ export const getBroadsheetData = createServerFn({ method: "GET" })
       }
     }
 
-    // Fetch class students, active subjects for this class, and score records
-    const [studentsRes, subjectsRes, scoresRes, pubRes, settingsRes] = await Promise.all([
-      supabase
-        .from("admissions")
-        .select("id, student_name, admission_number, class_admitted")
-        .eq("class_admitted", data.className)
-        .order("student_name"),
-      supabase.from("subjects").select("name").eq("active", true),
-      supabase
-        .from("student_assessments")
-        .select("admission_id, subject, assessment_type, score, out_of")
-        .eq("class_name", data.className)
-        .eq("term", data.term),
-      supabase
-        .from("result_publications")
-        .select("status, withheld_student_ids")
-        .eq("term", data.term)
-        .eq("class_name", data.className)
-        .maybeSingle(),
-      supabase
-        .from("tenant_settings")
-        .select("features")
-        .order("created_at", { ascending: true })
-        .limit(1)
-        .maybeSingle(),
-    ]);
-
-    if (studentsRes.error) throw new Error(studentsRes.error.message);
-    if (subjectsRes.error) throw new Error(subjectsRes.error.message);
-    if (scoresRes.error) throw new Error(scoresRes.error.message);
-
-    const rules = parseRules((settingsRes.data?.features as Record<string, unknown> | null)?.[RULES_FEATURE_KEY]);
-
-    // Extract subjects recorded in scores as well as subjects defined in subject master list
-    const subjectsSet = new Set<string>();
-    (subjectsRes.data ?? []).forEach((s) => subjectsSet.add(s.name));
-    (scoresRes.data ?? []).forEach((s) => subjectsSet.add(s.subject));
-    const subjectList = [...subjectsSet].sort();
-
-    // Transform scores into StudentScoreRecord format
-    const studentMap = new Map((studentsRes.data ?? []).map((s) => [s.id, s]));
-    const scores: StudentScoreRecord[] = (scoresRes.data ?? [])
-      .map((sc) => {
-        const student = studentMap.get(sc.admission_id);
-        if (!student) return null;
-        return {
-          admissionId: sc.admission_id,
-          studentName: student.student_name,
-          admissionNumber: student.admission_number,
-          subject: sc.subject,
-          assessmentType: sc.assessment_type,
-          score: Number(sc.score),
-          outOf: Number(sc.out_of || 100),
-        };
-      })
-      .filter((s): s is StudentScoreRecord => s !== null);
-
-    const publication = pubRes.data
-      ? {
-          status: pubRes.data.status as any,
-          withheldStudentIds: (pubRes.data.withheld_student_ids as string[]) ?? [],
-        }
-      : null;
-
-    const broadsheet = calculateBroadsheetMatrix(
-      data.term,
-      data.className,
-      studentsRes.data ?? [],
-      subjectList,
-      scores,
-      rules,
-      publication,
-    );
+    const { data: students, error } = await supabase.from("admissions").select("id").eq("class_admitted", data.className);
+    if (error) throw new Error(error.message);
+    const broadsheet = await loadResultMatrix(supabase, data.term, data.className, (students ?? []).map((student) => student.id));
 
     // If caller is staff and not admin, restrict broadsheet rows if needed or pass through scope info
     return {
@@ -196,14 +209,8 @@ export const getStudentTranscript = createServerFn({ method: "GET" })
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
 
-    // Load profile to check role
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("role")
-      .eq("id", userId)
-      .maybeSingle();
-
-    const userRole = profile?.role ?? "student";
+    const scope = await loadTeachingScope(supabase, userId);
+    const userRole = scope.role;
 
     // Fetch target student admission record
     const { data: student, error: studentErr } = await supabase
@@ -214,28 +221,12 @@ export const getStudentTranscript = createServerFn({ method: "GET" })
 
     if (studentErr || !student) throw new Error(studentErr?.message || "Student record not found.");
 
-    // Ownership check for non-staff/non-admin roles (students and parents)
-    if (userRole !== "super_admin" && userRole !== "school_manager" && userRole !== "staff") {
-      if (userRole === "student") {
-        if (student.student_profile_id !== userId) {
-          throw new Error("Forbidden: You can only view your own result transcript.");
-        }
-      } else if (userRole === "parent") {
-        // Verify parent-child relationship via admissions check
-        if (student.parent_profile_id !== userId) {
-          const { data: isParent } = await supabase
-            .from("admissions")
-            .select("id")
-            .eq("id", data.admissionId)
-            .or(`parent_profile_id.eq.${userId},student_profile_id.eq.${userId}`)
-            .maybeSingle();
-
-          if (!isParent) {
-            throw new Error("Forbidden: You can only view results for your children.");
-          }
-        }
+    if (!scope.isAdmin) {
+      if (scope.role === "staff") {
+        if (!scope.classes.includes(student.class_admitted)) throw new Error("This student is outside your assigned classes.");
       } else {
-        throw new Error("Forbidden");
+        const learners = await loadLearnerRecords(supabase, userId);
+        if (!learners.some((learner) => learner.id === student.id)) throw new Error("You can only view your own or your linked child's transcript.");
       }
     }
 
@@ -272,11 +263,9 @@ export const getStudentTranscript = createServerFn({ method: "GET" })
       };
     }
 
-    // Fetch full broadsheet data for the student's class to derive transcript context
-    const broadsheetResult = await getBroadsheetData({
-      data: { term: data.term, className: student.class_admitted },
-    });
-
+    // Learners receive only their authorized row; no other learner's marks are fetched.
+    const broadsheet = await loadResultMatrix(supabase, data.term, student.class_admitted, [student.id]);
+    const broadsheetResult = { broadsheet };
     const studentRow = broadsheetResult.broadsheet.students.find(
       (s) => s.admissionId === student.id,
     );
@@ -298,10 +287,10 @@ export const getStudentTranscript = createServerFn({ method: "GET" })
         dob: student.dob ?? null,
         gender: student.gender ?? null,
       },
-      result: studentRow ?? null,
-      subjectStats: broadsheetResult.broadsheet.subjectStats,
-      classAverage: broadsheetResult.broadsheet.classAverage,
-      totalStudents: broadsheetResult.broadsheet.totalStudents,
+      result: studentRow ? { ...studentRow, position: 0, subjects: Object.fromEntries(Object.entries(studentRow.subjects).map(([name, result]) => [name, { ...result, position: 0 }])) } : null,
+      subjectStats: {},
+      classAverage: null,
+      totalStudents: null,
       publicationStatus,
       gradeBands: broadsheetResult.broadsheet.gradeBands,
       principalRemark,

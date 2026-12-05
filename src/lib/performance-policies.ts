@@ -1,8 +1,15 @@
 import { num, type AcademicRules } from "./academic-rules";
-import type { PerformanceRiskRules } from "./performance-tracker.schemas";
+export interface PerformancePolicies {
+  academicMinScore: number;
+  attendanceMinPercent: number;
+  engagementMaxMissing: number;
+  progressMaxDecline: number;
+  smallGroupDisclosureLimit: number;
+  version: number;
+}
 
 /** Deleted thresholds disable that detector; defaults live in Academic Configuration. */
-export function getPerformancePolicies(rules: AcademicRules): PerformanceRiskRules {
+export function getPerformancePolicies(rules: AcademicRules): PerformancePolicies {
   return {
     academicMinScore: num(rules, "performance", "academic-min-score") ?? 0,
     attendanceMinPercent: num(rules, "performance", "attendance-min-percent") ?? 0,

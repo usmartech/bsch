@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { defaultRules } from "./academic-rules";
+import { getPerformancePolicies } from "./performance-policies";
 
 export const trackerFilterSchema = z.object({
   academicYear: z.string().trim().optional(),
@@ -12,30 +14,20 @@ export const trackerFilterSchema = z.object({
 
 export type TrackerFilter = z.infer<typeof trackerFilterSchema>;
 
-export const PERFORMANCE_RISK_RULES_FEATURE_KEY = "__performance_risk_rules";
+const riskDefaults = getPerformancePolicies(defaultRules());
 
 export const performanceRiskRulesSchema = z.object({
-  academicMinScore: z.number().min(0).max(100).default(50),
-  attendanceMinPercent: z.number().min(0).max(100).default(75),
-  engagementMaxMissing: z.number().min(0).max(100).default(20),
-  progressMaxDecline: z.number().min(0).max(100).default(10),
-  smallGroupDisclosureLimit: z.number().min(1).max(20).default(3),
-  version: z.number().int().min(0).default(1),
+  academicMinScore: z.number().min(0).max(100).default(riskDefaults.academicMinScore),
+  attendanceMinPercent: z.number().min(0).max(100).default(riskDefaults.attendanceMinPercent),
+  engagementMaxMissing: z.number().min(0).max(100).default(riskDefaults.engagementMaxMissing),
+  progressMaxDecline: z.number().min(0).max(100).default(riskDefaults.progressMaxDecline),
+  smallGroupDisclosureLimit: z.number().min(1).max(20).default(riskDefaults.smallGroupDisclosureLimit),
+  version: z.number().int().min(0).default(riskDefaults.version),
 });
 
 export type PerformanceRiskRules = z.infer<typeof performanceRiskRulesSchema>;
 
-export const INTERVENTION_STRATEGIES = [
-  "Targeted remedial lessons",
-  "Small-group instruction",
-  "Individual tutoring",
-  "Additional practice assignments",
-  "Revision exercises",
-  "Attendance follow-up",
-  "Parent or guardian engagement",
-  "Peer-supported learning",
-  "Referral to authorized student-support personnel",
-] as const;
+export const INTERVENTION_STRATEGIES = defaultRules().interventionStrategies;
 
 export type InterventionStrategy = (typeof INTERVENTION_STRATEGIES)[number];
 

@@ -74,17 +74,22 @@ import {
   addInterventionNote,
 } from "@/lib/performance-tracker.functions";
 import {
-  INTERVENTION_STRATEGIES,
   TrackerFilter,
 } from "@/lib/performance-tracker.schemas";
 
+import { useAcademicCalendar } from "@/hooks/useAcademicCalendar";
+import { useAcademicRules } from "@/hooks/useAcademicRules";
+import { PeriodDateInput, PeriodSelect } from "@/components/portal/PeriodFields";
+
 export function PerformanceTrackerManagement() {
+  const academicCalendar = useAcademicCalendar();
+  const academicRules = useAcademicRules();
   const [activeTab, setActiveTab] = useState<string>("overview");
 
   // Filters State
   const [filters, setFilters] = useState<TrackerFilter>({
-    academicYear: "2024/2025",
-    term: "Term 1",
+    academicYear: "",
+    term: "",
     educationLevel: "",
     className: "",
     subject: "",
@@ -110,11 +115,11 @@ export function PerformanceTrackerManagement() {
   // Create Intervention Form
   const [interventionForm, setInterventionForm] = useState({
     identifiedNeed: "",
-    strategy: INTERVENTION_STRATEGIES[0] as string,
+    strategy: "",
     responsibleStaffName: "",
     startDate: new Date().toISOString().slice(0, 10),
-    reviewDate: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
-    targetOutcome: "Achieve >= 60% overall score",
+    reviewDate: "",
+    targetOutcome: "",
   });
 
   const loadData = async () => {
@@ -164,8 +169,8 @@ export function PerformanceTrackerManagement() {
       await createInterventionPlan({
         data: {
           admissionId: targetStudentRisk.admissionId,
-          term: filters.term || "Term 1",
-          academicYear: filters.academicYear || "2024/2025",
+          term: filters.term || academicCalendar.current?.name || "",
+          academicYear: filters.academicYear || academicCalendar.calendar.academicYear,
           subject: filters.subject || "",
           riskIndicators: targetStudentRisk.reasons,
           baselinePerformance: targetStudentRisk.overallScore || 0,
@@ -217,36 +222,8 @@ export function PerformanceTrackerManagement() {
       {/* Top Header Controls & Comprehensive Filters */}
       <div className="surface p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-          {/* Academic Year */}
-          <Select
-            value={filters.academicYear || "2024/2025"}
-            onValueChange={(v) => setFilters((f) => ({ ...f, academicYear: v }))}
-          >
-            <SelectTrigger className="w-32">
-              <Calendar className="mr-1.5 size-3.5 text-muted-foreground" />
-              <SelectValue placeholder="Year" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="2024/2025">2024/2025</SelectItem>
-              <SelectItem value="2023/2024">2023/2024</SelectItem>
-              <SelectItem value="2022/2023">2022/2023</SelectItem>
-            </SelectContent>
-          </Select>
-
-          {/* Term */}
-          <Select
-            value={filters.term || "Term 1"}
-            onValueChange={(v) => setFilters((f) => ({ ...f, term: v }))}
-          >
-            <SelectTrigger className="w-28">
-              <SelectValue placeholder="Term" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="Term 1">Term 1</SelectItem>
-              <SelectItem value="Term 2">Term 2</SelectItem>
-              <SelectItem value="Term 3">Term 3</SelectItem>
-            </SelectContent>
-          </Select>
+          <Input aria-label="Academic year" className="w-32" value={academicCalendar.calendar.academicYear} readOnly />
+          <div className="w-40"><PeriodSelect value={filters.term || academicCalendar.current?.name || ""} onChange={(term) => setFilters((previous) => ({ ...previous, term }))} /></div>
 
           {/* Education Level */}
           <Select
@@ -333,12 +310,7 @@ export function PerformanceTrackerManagement() {
           </Button>
         </div>
 
-        {overviewData?.isAdmin && (
-          <Button variant="outline" size="sm" onClick={() => setRiskRulesOpen(true)}>
-            <Settings className="mr-1.5 size-3.5" />
-            Configure Risk Thresholds
-          </Button>
-        )}
+
       </div>
 
       {/* Main Tabs Navigation */}
@@ -1136,7 +1108,7 @@ export function PerformanceTrackerManagement() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {INTERVENTION_STRATEGIES.map((st) => (
+                  {academicRules.interventionStrategies.map((st) => (
                     <SelectItem key={st} value={st}>
                       {st}
                     </SelectItem>
@@ -1173,25 +1145,11 @@ export function PerformanceTrackerManagement() {
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <Label>Start Date</Label>
-                <Input
-                  type="date"
-                  className="mt-1"
-                  value={interventionForm.startDate}
-                  onChange={(e) =>
-                    setInterventionForm((f) => ({ ...f, startDate: e.target.value }))
-                  }
-                />
+                <PeriodDateInput value={interventionForm.startDate} onChange={(startDate) => setInterventionForm((previous) => ({ ...previous, startDate }))} />
               </div>
               <div>
                 <Label>Planned Review Date</Label>
-                <Input
-                  type="date"
-                  className="mt-1"
-                  value={interventionForm.reviewDate}
-                  onChange={(e) =>
-                    setInterventionForm((f) => ({ ...f, reviewDate: e.target.value }))
-                  }
-                />
+                <PeriodDateInput value={interventionForm.reviewDate} onChange={(reviewDate) => setInterventionForm((previous) => ({ ...previous, reviewDate }))} />
               </div>
             </div>
 
