@@ -1,0 +1,41 @@
+DO $$
+DECLARE school uuid; actor uuid; admission uuid; book uuid; issued uuid; draft uuid; first jsonb; replay jsonb; other jsonb; saved jsonb; stamp timestamptz; copies integer; rejected boolean;
+BEGIN
+ SELECT p.school_id,p.id INTO school,actor FROM public.profiles p JOIN public.schools s ON s.id=p.school_id WHERE p.status='active' AND s.active ORDER BY p.created_at LIMIT 1;
+ IF school IS NULL THEN RAISE EXCEPTION 'Verification requires an existing school-linked account.'; END IF;
+ BEGIN
+  INSERT INTO public.admissions(school_id,student_name,parent_name,parent_email,class_admitted,admission_number) VALUES(school,'Governance verification learner','Verification guardian','verification@example.invalid','Verification class','VERIFY-'||gen_random_uuid()::text) RETURNING id INTO admission;
+  first:=public.persist_billing_run(school,'VERIFY-YEAR','VERIFY-PERIOD','all','',jsonb_build_array(jsonb_build_object('admission_id',admission,'amount_due',125,'due_date',current_date)),'Verification only',actor);
+  replay:=public.persist_billing_run(school,'VERIFY-YEAR','VERIFY-PERIOD','all','',jsonb_build_array(jsonb_build_object('admission_id',admission,'amount_due',125,'due_date',current_date)),'Verification retry',actor);
+  IF first->>'studentsBilled'<>'1' OR first->>'totalBilled'<>'125' OR replay->>'replayed'<>'true' OR (SELECT count(*) FROM public.student_fees WHERE admission_id=admission)<>1 THEN RAISE EXCEPTION 'Billing retry verification failed.'; END IF;
+  other:=public.persist_billing_run(school,'VERIFY-YEAR','VERIFY-PERIOD','class','Verification class',jsonb_build_array(jsonb_build_object('admission_id',admission,'amount_due',125,'due_date',current_date)),'Verification overlap',actor);
+  IF other->>'studentsBilled'<>'0' OR (SELECT count(*) FROM public.student_fees WHERE admission_id=admission)<>1 THEN RAISE EXCEPTION 'Overlapping billing verification failed.'; END IF;
+  other:=public.persist_billing_run(school,'VERIFY-NEXT-YEAR','VERIFY-PERIOD','all','',jsonb_build_array(jsonb_build_object('admission_id',admission,'amount_due',125,'due_date',current_date)),'Verification next year',actor);
+  IF other->>'studentsBilled'<>'1' OR (SELECT count(*) FROM public.student_fees WHERE admission_id=admission)<>2 THEN RAISE EXCEPTION 'Billing year isolation verification failed.'; END IF;
+  saved:=public.persist_finance_draft(school,'verification','verification-'||gen_random_uuid()::text,'{}','Verification only',NULL,false,0,NULL,actor);
+  draft:=(saved->>'id')::uuid;
+  SELECT updated_at INTO stamp FROM public.finance_config_sections WHERE id=draft;
+  rejected:=false;
+  BEGIN PERFORM public.persist_finance_draft(school,'verification',(SELECT section_key FROM public.finance_config_sections WHERE id=draft),'{}','Stale edit',NULL,false,1,stamp-interval '1 second',actor); EXCEPTION WHEN serialization_failure THEN rejected:=true; END;
+  IF NOT rejected THEN RAISE EXCEPTION 'Finance stale draft verification failed.'; END IF;
+  PERFORM public.persist_finance_status(draft,school,'draft','review',actor);
+  rejected:=false;
+  BEGIN PERFORM public.persist_finance_status(draft,school,'draft','approved',actor); EXCEPTION WHEN serialization_failure THEN rejected:=true; END;
+  IF NOT rejected OR (SELECT status FROM public.finance_config_sections WHERE id=draft)<>'review' THEN RAISE EXCEPTION 'Finance stale status verification failed.'; END IF;
+  INSERT INTO public.library_books(school_id,title,author,total_copies,available_copies,status) VALUES(school,'Governance verification book','Verification author',1,1,'available') RETURNING id INTO book;
+  saved:=public.persist_library_loan('issue',school,actor,jsonb_build_object('book_id',book,'borrower_type','student','borrower_admission_id',admission,'borrower_name','Governance verification learner','borrower_identifier','VERIFY','issue_date',current_date,'due_date',current_date+14),1);
+  issued:=(saved->>'id')::uuid;
+  SELECT available_copies INTO copies FROM public.library_books WHERE id=book;
+  IF copies<>0 THEN RAISE EXCEPTION 'Library checkout inventory verification failed.'; END IF;
+  rejected:=false;
+  BEGIN PERFORM public.persist_library_loan('issue',school,actor,jsonb_build_object('book_id',book,'borrower_type','student','borrower_admission_id',admission,'borrower_name','Governance verification learner','issue_date',current_date,'due_date',current_date+14),1); EXCEPTION WHEN raise_exception THEN rejected:=true; END;
+  IF NOT rejected THEN RAISE EXCEPTION 'Library stock verification failed.'; END IF;
+  PERFORM public.persist_library_loan('return',school,actor,jsonb_build_object('id',issued,'return_date',current_date,'fine_amount',0),NULL);
+  rejected:=false;
+  BEGIN PERFORM public.persist_library_loan('return',school,actor,jsonb_build_object('id',issued,'return_date',current_date,'fine_amount',0),NULL); EXCEPTION WHEN raise_exception THEN rejected:=true; END;
+  SELECT available_copies INTO copies FROM public.library_books WHERE id=book;
+  IF NOT rejected OR copies<>1 THEN RAISE EXCEPTION 'Library repeated return verification failed.'; END IF;
+  RAISE EXCEPTION USING ERRCODE='ZX001', MESSAGE='Verification passed; rollback fixtures.';
+ EXCEPTION WHEN SQLSTATE 'ZX001' THEN NULL;
+ END;
+END $$;

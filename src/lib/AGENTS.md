@@ -5,3 +5,6 @@
 - The password policy lives only in src/lib/password-policy.ts (rules, zod schema, generator) and new-password fields use PasswordInput/PasswordStrength — client and server enforce the same rules.
 - Education-level scoping (class level, subjects per class, which priced finance items apply to a level and their per-level amount in metadata.levels) lives only in src/lib/education-levels.ts; UI filters and server writes both use it — one rule set.
 - Learner access to assignments, exams, lessons and timetables resolves only through saved admission profile links in learning-access.server.ts; exam answers are final only via the protected persist_exam_result path — no name/phone/email matching or student-writable scores.
+- Operations modules use operations-rules.server.ts and the staff gate in admin.server.ts; protected transactional saves keep library inventory, finance versions/billing and conversations consistent without read-time seeding.
+- Student support uses academic-access.server.ts for teaching-assignment scope; performance-policies.ts reads Academic Configuration, including strategy lists, so there is no independent risk editor.
+- Billing identities include the authoritative academic year and period via billing-contract.ts; transactional persistence prevents retries or overlapping scopes from creating duplicate charges.

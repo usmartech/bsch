@@ -66,7 +66,8 @@ import {
   reserveLibraryBook,
   cancelLibraryReservation,
 } from "@/lib/library.functions";
-import { calculateDueDate } from "@/lib/library";
+import { calculateDueDate, calculateLateFine } from "@/lib/library";
+import { PeriodDateInput } from "@/components/portal/PeriodFields";
 
 export function LibraryManagement() {
   const { profile } = useSession();
@@ -132,6 +133,8 @@ export function LibraryManagement() {
   const [customFineAmount, setCustomFineAmount] = useState<number>(0);
   const [returnNotes, setReturnNotes] = useState("");
   const [returnSubmitting, setReturnSubmitting] = useState(false);
+  const [renewTarget, setRenewTarget] = useState<any | null>(null);
+  const [renewDueDate, setRenewDueDate] = useState("");
 
   // Reservations State
   const [reservations, setReservations] = useState<any[]>([]);
@@ -362,13 +365,14 @@ export function LibraryManagement() {
   }
 
   // Handle Renewal
-  async function handleRenewLoan(loan: any) {
+  async function handleRenewLoan(loan: any, selectedDueDate?: string) {
     if (!stats?.policies) return;
-    if (stats.policies.loanDays === null) {
-      toast.error("Select an extended due date before renewing this loan.");
+    if (stats.policies.loanDays === null && !selectedDueDate) {
+      setRenewTarget(loan);
+      setRenewDueDate(loan.dueDate);
       return;
     }
-    const newDueDate = calculateDueDate(format(new Date(), "yyyy-MM-dd"), stats.policies.loanDays);
+    const newDueDate = selectedDueDate ?? calculateDueDate(format(new Date(), "yyyy-MM-dd"), stats.policies.loanDays);
 
     try {
       await renewLibraryLoan({
@@ -378,6 +382,7 @@ export function LibraryManagement() {
         },
       });
       toast.success(`Loan renewed until ${newDueDate}`);
+      setRenewTarget(null);
       refreshData();
     } catch (err: any) {
       toast.error(err.message || "Failed to renew loan");
@@ -845,20 +850,12 @@ export function LibraryManagement() {
 
                     <div className="space-y-2">
                       <Label>Issue Date</Label>
-                      <Input
-                        type="date"
-                        value={checkoutIssueDate}
-                        onChange={(e) => setCheckoutIssueDate(e.target.value)}
-                      />
+                      <PeriodDateInput value={checkoutIssueDate} onChange={setCheckoutIssueDate} />
                     </div>
 
                     <div className="space-y-2">
                       <Label>Due Date{stats?.policies?.loanDays == null ? "" : ` (${stats.policies.loanDays} days)`}</Label>
-                      <Input
-                        type="date"
-                        value={checkoutDueDate}
-                        onChange={(e) => setCheckoutDueDate(e.target.value)}
-                      />
+                      <PeriodDateInput value={checkoutDueDate} onChange={setCheckoutDueDate} />
                     </div>
 
                     <div className="space-y-2 sm:col-span-2">
@@ -1436,6 +1433,18 @@ export function LibraryManagement() {
         </DialogContent>
       </Dialog>
 
+      <Dialog open={!!renewTarget} onOpenChange={(open) => !open && setRenewTarget(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader><DialogTitle>Renew library loan</DialogTitle><DialogDescription>{renewTarget?.bookTitle}</DialogDescription></DialogHeader>
+          <Label>Extended due date</Label>
+          <PeriodDateInput value={renewDueDate} onChange={setRenewDueDate} />
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRenewTarget(null)}>Cancel</Button>
+            <Button disabled={!renewTarget || renewDueDate <= renewTarget.dueDate} onClick={() => renewTarget && void handleRenewLoan(renewTarget, renewDueDate)}>Confirm renewal</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* RETURN BOOK DIALOG */}
       <Dialog open={!!selectedLoanForReturn} onOpenChange={(open) => !open && setSelectedLoanForReturn(null)}>
         <DialogContent className="max-w-md">
@@ -1456,22 +1465,12 @@ export function LibraryManagement() {
 
               <div className="space-y-2">
                 <Label>Return Date</Label>
-                <Input
-                  type="date"
-                  value={returnDate}
-                  onChange={(e) => setReturnDate(e.target.value)}
-                />
+                <PeriodDateInput value={returnDate} onChange={setReturnDate} />
               </div>
 
               <div className="space-y-2">
                 <Label>Fine Amount to Charge ({financeConfig.symbol})</Label>
-                <Input
-                  type="number"
-                  min={0}
-                  step={0.5}
-                  value={customFineAmount}
-                  onChange={(e) => setCustomFineAmount(parseFloat(e.target.value) || 0)}
-                />
+                <p>{financeConfig.money(calculateLateFine(selectedLoanForReturn.dueDate, returnDate, stats?.policies?.finePerDay ?? 0).fineAmount)}</p>
               </div>
 
               <div className="space-y-2">
