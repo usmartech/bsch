@@ -153,7 +153,7 @@ export function LibraryManagement() {
       setReservations(reservationsData);
 
       // Auto update checkout due date based on ops policies
-      if (statsData?.policies?.loanDays) {
+      if (typeof statsData?.policies?.loanDays === "number") {
         setCheckoutDueDate(calculateDueDate(checkoutIssueDate, statsData.policies.loanDays));
       }
     } catch (err: any) {
@@ -169,7 +169,7 @@ export function LibraryManagement() {
 
   // Recalculate due date when issue date changes
   useEffect(() => {
-    if (stats?.policies?.loanDays) {
+    if (typeof stats?.policies?.loanDays === "number") {
       setCheckoutDueDate(calculateDueDate(checkoutIssueDate, stats.policies.loanDays));
     }
   }, [checkoutIssueDate, stats?.policies?.loanDays]);
@@ -364,6 +364,10 @@ export function LibraryManagement() {
   // Handle Renewal
   async function handleRenewLoan(loan: any) {
     if (!stats?.policies) return;
+    if (stats.policies.loanDays === null) {
+      toast.error("Select an extended due date before renewing this loan.");
+      return;
+    }
     const newDueDate = calculateDueDate(format(new Date(), "yyyy-MM-dd"), stats.policies.loanDays);
 
     try {
@@ -849,7 +853,7 @@ export function LibraryManagement() {
                     </div>
 
                     <div className="space-y-2">
-                      <Label>Due Date (Auto-calculated: {stats?.policies?.loanDays || 14} days)</Label>
+                      <Label>Due Date{stats?.policies?.loanDays == null ? "" : ` (${stats.policies.loanDays} days)`}</Label>
                       <Input
                         type="date"
                         value={checkoutDueDate}
@@ -1155,26 +1159,26 @@ export function LibraryManagement() {
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <div className="rounded-lg border border-border bg-card p-4">
                   <p className="text-xs text-muted-foreground uppercase tracking-wide font-medium">Standard Loan Period</p>
-                  <p className="text-2xl font-bold mt-1">{stats?.policies?.loanDays || 14} days</p>
+                  <p className="text-2xl font-bold mt-1">{stats?.policies?.loanDays == null ? "Not restricted" : `${stats.policies.loanDays} days`}</p>
                   <p className="text-xs text-muted-foreground mt-1">Default borrowing window per checkout</p>
                 </div>
 
                 <div className="rounded-lg border border-border bg-card p-4">
                   <p className="text-xs text-muted-foreground uppercase tracking-wide font-medium">Max Books Per Borrower</p>
-                  <p className="text-2xl font-bold mt-1">{stats?.policies?.maxLoans || 3} books</p>
+                  <p className="text-2xl font-bold mt-1">{stats?.policies?.maxLoans === Number.MAX_SAFE_INTEGER ? "Unlimited" : `${stats?.policies?.maxLoans ?? 0} books`}</p>
                   <p className="text-xs text-muted-foreground mt-1">Maximum active loans enforced at checkout</p>
                 </div>
 
                 <div className="rounded-lg border border-border bg-card p-4">
                   <p className="text-xs text-muted-foreground uppercase tracking-wide font-medium">Renewals Allowed</p>
-                  <p className="text-2xl font-bold mt-1">{stats?.policies?.renewals || 1} renewal</p>
+                  <p className="text-2xl font-bold mt-1">{stats?.policies?.renewals === Number.MAX_SAFE_INTEGER ? "Unlimited" : `${stats?.policies?.renewals ?? 0} renewals`}</p>
                   <p className="text-xs text-muted-foreground mt-1">Max times a borrower can extend a loan</p>
                 </div>
 
                 <div className="rounded-lg border border-border bg-card p-4">
                   <p className="text-xs text-muted-foreground uppercase tracking-wide font-medium">Daily Late Fine</p>
                   <p className="text-2xl font-bold mt-1 text-destructive">
-                    {financeConfig.money(stats?.policies?.finePerDay || 1)} / day
+                    {financeConfig.money(stats?.policies?.finePerDay ?? 0)} / day
                   </p>
                   <p className="text-xs text-muted-foreground mt-1">Automatic overdue penalty per calendar day</p>
                 </div>

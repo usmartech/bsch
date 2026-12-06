@@ -12,6 +12,7 @@ import {
   checkBorrowerEligibility,
   checkRenewalEligibility,
   getLibraryPolicies,
+  resolveLoanDueDate,
 } from "@/lib/library";
 import {
   bookIdSchema,
@@ -561,8 +562,7 @@ export const issueLibraryLoan = createServerFn({ method: "POST" })
       if (error || !profile || profile.status !== "active" || !(await isStaffOrAdmin(supabase, profile.id))) throw new Error("An active staff record is required.");
       borrower = { profileId: profile.id, admissionId: null, name: profile.full_name, identifier: profile.employee_id ?? "", className: "", department: profile.department ?? "" };
     }
-    const dueDate = policies.loanDays === 0 ? data.dueDate : calculateDueDate(data.issueDate, policies.loanDays);
-    if (data.dueDate !== dueDate) throw new Error("Due date must follow the configured loan period.");
+    const dueDate = resolveLoanDueDate(data.issueDate, data.dueDate, policies);
     return persistLoan(supabase, context.userId, "issue", {
       book_id: data.bookId, borrower_type: data.borrowerType, borrower_profile_id: borrower.profileId,
       borrower_admission_id: borrower.admissionId, borrower_name: borrower.name, borrower_identifier: borrower.identifier,
@@ -620,7 +620,7 @@ export const renewLibraryLoan = createServerFn({ method: "POST" })
     await assertPeriodOpen(supabase, { date: today });
     const eligibility = checkRenewalEligibility(loan.renewal_count || 0, policies.renewals);
     if (!eligibility.eligible) throw new Error(eligibility.reason || "Loan cannot be renewed.");
-    const dueDate = policies.loanDays === 0 ? data.extendedDueDate : calculateDueDate(today, policies.loanDays);
+    const dueDate = resolveLoanDueDate(today, data.extendedDueDate, policies);
     if (data.extendedDueDate !== dueDate || dueDate <= loan.due_date) throw new Error("Renewal date must extend the loan using the configured period.");
     return persistLoan(supabase, context.userId, "renew", { id: loan.id, due_date: dueDate, renewal_count: (loan.renewal_count || 0) + 1 });
   });

@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import type { Database } from "@/integrations/supabase/types";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { resolveProvisionedSchool } from "@/lib/school.server";
 import { loadOpsRules } from "@/lib/operations-rules.server";
@@ -344,7 +345,8 @@ export const startConversation = createServerFn({ method: "POST" })
       _school: schoolContext.id, _actor: userId, _participants: allUserIds, _title: data.title, _group: data.isGroup,
     });
     if (error) throw new Error(error.message);
-    return conversation;
+    if (!conversation || typeof conversation !== "object" || Array.isArray(conversation) || typeof conversation["id"] !== "string") throw new Error("Could not confirm the saved conversation.");
+    return conversation as Database["public"]["Tables"]["messaging_conversations"]["Row"];
   });
 
 export const sendDirectMessage = createServerFn({ method: "POST" })
@@ -381,7 +383,8 @@ export const sendDirectMessage = createServerFn({ method: "POST" })
       _preview: data.content.length > 80 ? `${data.content.slice(0, 80)}...` : data.content,
     });
     if (error) throw new Error(error.message);
-    return message;
+    if (!message || typeof message !== "object" || Array.isArray(message) || typeof message["id"] !== "string") throw new Error("Could not confirm the saved message.");
+    return message as Database["public"]["Tables"]["messaging_direct_messages"]["Row"];
   });
 
 export const markConversationRead = createServerFn({ method: "POST" })

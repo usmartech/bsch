@@ -460,7 +460,7 @@ export function ResultsManagement() {
                     <div>
                       <span className="text-xs text-muted-foreground block font-medium">Class Rank</span>
                       <span className="font-bold text-primary">
-                        {transcriptRes.result.position && transcriptRes.totalStudents ? `${transcriptRes.result.position} / ${transcriptRes.totalStudents}` : "—"}
+                        —
                       </span>
                     </div>
                     <div>

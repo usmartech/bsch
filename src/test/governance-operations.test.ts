@@ -1,13 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { defaultOpsRules } from "@/lib/operations-rules";
 import { defaultRules, parseRules } from "@/lib/academic-rules";
-import { getLibraryPolicies, checkBorrowerEligibility, checkRenewalEligibility } from "@/lib/library";
+import { getLibraryPolicies, checkBorrowerEligibility, checkRenewalEligibility, resolveLoanDueDate } from "@/lib/library";
 import { assertAnnouncementPolicy, extractMessagingPolicies } from "@/lib/messaging";
 import { assertBannerPolicy, isNoticeWithinRetention } from "@/lib/publicity";
 import { getPerformancePolicies } from "@/lib/performance-policies";
 import { saveSectionSchema, sectionStatusSchema } from "@/lib/finance-config.schemas";
+import { assertBillingCalendar } from "@/lib/billing-contract";
+import { defaultCalendar } from "@/lib/academic-calendar";
 
 describe("centrally governed operations", () => {
+  it("enforces a configured zero-day loan period instead of treating it as deleted", () => {
+    const rules = defaultOpsRules();
+    rules.library = [{ key: "loan-days", label: "Period", value: 0 }];
+    expect(() => resolveLoanDueDate("2026-12-01", "2026-12-02", getLibraryPolicies(rules))).toThrow("configured loan period");
+    expect(resolveLoanDueDate("2026-12-01", "2026-12-01", getLibraryPolicies(rules))).toBe("2026-12-01");
+  });
   it("applies a changed school loan limit instead of the old default", () => {
     const rules = defaultOpsRules();
     rules.library = [{ key: "max-loans", label: "Limit", value: 2 }];
@@ -54,6 +62,14 @@ describe("centrally governed operations", () => {
 });
 
 describe("central academic support and finance contracts", () => {
+  it("rejects a billing run with an independently invented academic year", () => {
+    const calendar = defaultCalendar();
+    expect(() => assertBillingCalendar(calendar, { academicYear: "invented-year", period: calendar.periods[0]?.name ?? "Term 1" })).toThrow("configured for this school");
+  });
+  it("rejects a billing run for a period outside the school calendar", () => {
+    const calendar = defaultCalendar();
+    expect(() => assertBillingCalendar(calendar, { academicYear: calendar.academicYear, period: "invented-period" })).toThrow("configured for this school");
+  });
   it("reads risk thresholds from Academic Configuration", () => {
     const rules = defaultRules();
     rules.performance = [{ key: "academic-min-score", label: "Minimum", value: 62 }];

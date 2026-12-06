@@ -2,7 +2,7 @@ import { addDays, differenceInCalendarDays, parseISO, format } from "date-fns";
 import { opsValue, type OpsRules } from "@/lib/operations-rules";
 
 export interface LibraryPolicies {
-  loanDays: number;
+  loanDays: number | null;
   maxLoans: number;
   renewals: number;
   finePerDay: number;
@@ -19,11 +19,18 @@ export function getLibraryPolicies(opsRules: OpsRules): LibraryPolicies {
   const finePerDayVal = opsValue(opsRules, "library", "fine-per-day");
 
   return {
-    loanDays: typeof loanDaysVal === "number" ? loanDaysVal : 0,
+    loanDays: typeof loanDaysVal === "number" ? loanDaysVal : null,
     maxLoans: typeof maxLoansVal === "number" ? maxLoansVal : Number.MAX_SAFE_INTEGER,
     renewals: typeof renewalsVal === "number" ? renewalsVal : Number.MAX_SAFE_INTEGER,
     finePerDay: typeof finePerDayVal === "number" ? finePerDayVal : 0,
   };
+}
+
+/** Only deleting the loan-period rule allows a manually selected due date. */
+export function resolveLoanDueDate(issueDate: string, requestedDate: string, policies: LibraryPolicies) {
+  const expected = policies.loanDays === null ? requestedDate : calculateDueDate(issueDate, policies.loanDays);
+  if (requestedDate !== expected) throw new Error("Due date must follow the configured loan period.");
+  return expected;
 }
 
 /**
