@@ -266,8 +266,8 @@ export const getPerformanceTrackerOverview = createServerFn({ method: "GET" })
     const totalRecordedTasks = filteredScores.length;
     const teacherAssessmentTimeliness = {
       completedAssessments: totalRecordedTasks,
-      onTimeSubmissionsPercent: totalRecordedTasks > 0 ? 94 : 100,
-      pendingGradingCount: 0,
+      onTimeSubmissionsPercent: null,
+      pendingGradingCount: null,
     };
 
     return {
@@ -287,6 +287,10 @@ export const getPerformanceTrackerOverview = createServerFn({ method: "GET" })
       teacherAssessmentTimeliness,
       userRole: scope.role,
       isAdmin: scope.isAdmin,
+      filterOptions: {
+        classes: (classesRes.data ?? []).filter((item) => scope.isAdmin || scope.classes.includes(item.name)),
+        subjects: (subjectsRes.data ?? []).filter((item) => scope.isAdmin || scope.subjects.includes(item.name)),
+      },
     };
   });
 
@@ -767,29 +771,10 @@ export const addInterventionNote = createServerFn({ method: "POST" })
     await assertAcademicStudentAccess(supabase, context.userId, intervention.admission_id);
     await assertPeriodOpen(supabase, { period: intervention.term });
 
-    const { data: existing, error: fetchErr } = await supabase
-      .from("interventions")
-      .select("progress_notes")
-      .eq("id", data.id)
-      .single();
-
-    if (fetchErr) throw new Error(fetchErr.message);
-
-    const notes = Array.isArray(existing.progress_notes) ? existing.progress_notes : [];
-    const newNote = {
-      id: crypto.randomUUID(),
-      content: data.note,
-      authorId: userId,
-      createdAt: new Date().toISOString(),
-    };
-
-    const { error } = await supabase
-      .from("interventions")
-      .update({ progress_notes: [...notes, newNote] })
-      .eq("id", data.id);
-
+    const { error } = await supabase.rpc("append_intervention_note", {
+      _id: data.id, _note: { id: crypto.randomUUID(), content: data.note, authorId: userId, createdAt: new Date().toISOString() },
+    });
     if (error) throw new Error(error.message);
-
     return { success: true };
   });
 

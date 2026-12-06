@@ -289,6 +289,14 @@ export const deleteFinanceConfigRow = createServerFn({ method: "POST" })
   .inputValidator((d: unknown) => deleteSchema.parse(d))
   .handler(async ({ data, context }) => {
     await assertSuperAdmin(context.supabase, context.userId);
+    if (data.kind === "section") {
+      const school = await resolveProvisionedSchool(context.supabase);
+      if (!school) throw new Error("School context unavailable.");
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const { error } = await supabaseAdmin.rpc("delete_finance_version", { _id: data.id, _school: school.id, _actor: context.userId });
+      if (error) throw new Error(error.message);
+      return { ok: true };
+    }
     const table =
       data.kind === "item"
         ? "finance_reference_items"

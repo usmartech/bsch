@@ -339,70 +339,12 @@ export const startConversation = createServerFn({ method: "POST" })
     const { data: recipients, error: recipientError } = await supabase.from("profiles").select("id")
       .eq("school_id", schoolContext.id).eq("status", "active").in("id", allUserIds);
     if (recipientError || recipients?.length !== allUserIds.length) throw new Error("Every participant must be an active member of your school.");
-    // Check for existing 1-on-1 thread deduplication when not creating an explicit group
-    if (!data.isGroup && allUserIds.length === 2) {
-      const recipientId = allUserIds.find((id) => id !== profile.id);
-      if (recipientId) {
-        const { data: myConvs } = await supabase
-          .from("messaging_conversation_participants")
-          .select("conversation_id")
-          .eq("user_id", profile.id);
-
-        const convIds = (myConvs || []).map((c: any) => c.conversation_id);
-        if (convIds.length > 0) {
-          const { data: otherConvs } = await supabase
-            .from("messaging_conversation_participants")
-            .select("conversation_id")
-            .eq("user_id", recipientId)
-            .in("conversation_id", convIds);
-
-          const sharedConvIds = (otherConvs || []).map((c: any) => c.conversation_id);
-          if (sharedConvIds.length > 0) {
-            const { data: directConvs } = await supabase
-              .from("messaging_conversations")
-              .select("*")
-              .in("id", sharedConvIds)
-              .eq("is_group", false)
-              .limit(1);
-
-            if (directConvs && directConvs.length > 0) {
-              return directConvs[0];
-            }
-          }
-        }
-      }
-    }
-
-    const school = await resolveProvisionedSchool(supabase);
-
-    // Create conversation record
-    const { data: conv, error: convErr } = await supabase
-      .from("messaging_conversations")
-      .insert({
-        school_id: school?.id || null,
-        title: data.title || "",
-        is_group: data.isGroup || false,
-        created_by: profile.id,
-      })
-      .select()
-      .single();
-
-    if (convErr) throw new Error(`Failed to create conversation: ${convErr.message}`);
-
-    // Add current user + requested recipients as participants
-    const participantsPayload = allUserIds.map((uid) => ({
-      conversation_id: conv.id,
-      user_id: uid,
-      role: uid === profile.id ? "owner" : "member",
-    }));
-
-    const { error: partErr } = await supabase
-      .from("messaging_conversation_participants")
-      .insert(participantsPayload);
-
-    if (partErr) throw new Error(`Failed to add participants: ${partErr.message}`);
-
-    return conv;
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: conversation, error } = await supabaseAdmin.rpc("persist_conversation", {
+      _school: schoolContext.id, _actor: userId, _participants: allUserIds, _title: data.title, _group: data.isGroup,
+    });
+    if (error) throw new Error(error.message);
+    return conversation;
   });
 
 export const sendDirectMessage = createServerFn({ method: "POST" })
@@ -430,41 +372,16 @@ export const sendDirectMessage = createServerFn({ method: "POST" })
     }
 
     await assertParticipant(supabase, userId, data.conversationId);
-    // Insert message
-    const { data: msg, error: msgErr } = await supabase
-      .from("messaging_direct_messages")
-      .insert({
-        conversation_id: data.conversationId,
-        sender_id: profile.id,
-        content: data.content,
-        attachment_url: data.attachmentUrl || "",
-        attachment_name: data.attachmentName || "",
-      })
-      .select()
-      .single();
-
-    if (msgErr) throw new Error(`Failed to send message: ${msgErr.message}`);
-
-    // Update conversation last message timestamp & preview
-    const preview = data.content.length > 80 ? `${data.content.slice(0, 80)}...` : data.content;
-    const nowIso = new Date().toISOString();
-
-    await supabase
-      .from("messaging_conversations")
-      .update({
-        last_message_at: nowIso,
-        last_message_preview: preview,
-      })
-      .eq("id", data.conversationId);
-
-    // Update current sender's last read timestamp
-    await supabase
-      .from("messaging_conversation_participants")
-      .update({ last_read_at: nowIso })
-      .eq("conversation_id", data.conversationId)
-      .eq("user_id", profile.id);
-
-    return msg;
+    const school = await resolveProvisionedSchool(supabase);
+    if (!school) throw new Error("School context unavailable.");
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: message, error } = await supabaseAdmin.rpc("persist_direct_message", {
+      _school: school.id, _actor: userId, _conversation: data.conversationId, _content: data.content,
+      _attachment_url: data.attachmentUrl, _attachment_name: data.attachmentName,
+      _preview: data.content.length > 80 ? `${data.content.slice(0, 80)}...` : data.content,
+    });
+    if (error) throw new Error(error.message);
+    return message;
   });
 
 export const markConversationRead = createServerFn({ method: "POST" })

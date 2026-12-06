@@ -13,6 +13,7 @@ import {
   recordPaymentSchema,
 } from "@/lib/fees-invoicing.schemas";
 import { getActiveFinanceConfig } from "@/lib/finance-config.functions";
+import { assertBillingCalendar } from "@/lib/billing-contract";
 
 /** Returns all data needed by the Fees & Invoicing portal module. */
 export const getFeesInvoicingOverview = createServerFn({ method: "GET" })
@@ -106,8 +107,8 @@ export const executeBillingRun = createServerFn({ method: "POST" })
 
     // Check academic calendar lock status
     const calendar = (await loadCalendar(supabase)) ?? parseCalendar(null);
-    const blockReason = writeBlockReason(calendar, { period: data.period });
-    if (blockReason) throw new Error(blockReason);
+    assertBillingCalendar(calendar, data);
+    if (data.targetScope !== "all" && !data.targetValue.trim()) throw new Error("Select a class or education level for this billing run.");
 
     const school = await resolveProvisionedSchool(supabase);
     if (!school) throw new Error("No provisioned school context found.");
@@ -162,8 +163,6 @@ export const executeBillingRun = createServerFn({ method: "POST" })
     await assertPeriodOpen(supabase, { period: data.period, ...(data.dueDate ? { date: data.dueDate } : {}) });
     const defaultDueDate = data.dueDate || (await calendarPeriodEnd(supabase, data.period)) || null;
 
-    let totalBilled = 0;
-    let studentsBilledCount = 0;
     const feeInserts: Array<{
       admission_id: string;
       term: string;
@@ -191,8 +190,6 @@ export const executeBillingRun = createServerFn({ method: "POST" })
           due_date: defaultDueDate,
           status: "pending",
         });
-        totalBilled += amountDue;
-        studentsBilledCount++;
       }
     }
 

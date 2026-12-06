@@ -238,9 +238,7 @@ export function PerformanceTrackerManagement() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all_levels">All Levels</SelectItem>
-              <SelectItem value="Primary">Primary</SelectItem>
-              <SelectItem value="JHS">JHS</SelectItem>
-              <SelectItem value="SHS">SHS</SelectItem>
+              {Array.from(new Set<string>((overviewData?.filterOptions?.classes ?? []).map((item: any) => item.level_code))).filter(Boolean).map((level) => <SelectItem key={level} value={level}>{level}</SelectItem>)}
             </SelectContent>
           </Select>
 
@@ -257,11 +255,7 @@ export function PerformanceTrackerManagement() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all_classes">All Classes</SelectItem>
-              <SelectItem value="Primary 1">Primary 1</SelectItem>
-              <SelectItem value="Primary 2">Primary 2</SelectItem>
-              <SelectItem value="JHS 1">JHS 1</SelectItem>
-              <SelectItem value="JHS 2">JHS 2</SelectItem>
-              <SelectItem value="SHS 1">SHS 1</SelectItem>
+              {(overviewData?.filterOptions?.classes ?? []).map((item: any) => <SelectItem key={item.id} value={item.name}>{item.name}</SelectItem>)}
             </SelectContent>
           </Select>
 
@@ -296,11 +290,7 @@ export function PerformanceTrackerManagement() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all_subjects">All Subjects</SelectItem>
-              <SelectItem value="Mathematics">Mathematics</SelectItem>
-              <SelectItem value="English Language">English Language</SelectItem>
-              <SelectItem value="Integrated Science">Integrated Science</SelectItem>
-              <SelectItem value="Social Studies">Social Studies</SelectItem>
-              <SelectItem value="ICT">ICT</SelectItem>
+              {(overviewData?.filterOptions?.subjects ?? []).map((item: any) => <SelectItem key={item.name} value={item.name}>{item.name}</SelectItem>)}
             </SelectContent>
           </Select>
 
@@ -545,13 +535,13 @@ export function PerformanceTrackerManagement() {
                   <div className="flex justify-between items-center text-sm border-b pb-2">
                     <span className="text-muted-foreground">On-Time Submissions</span>
                     <span className="font-semibold text-emerald-600">
-                      {overviewData?.teacherAssessmentTimeliness?.onTimeSubmissionsPercent}%
+                      {overviewData?.teacherAssessmentTimeliness?.onTimeSubmissionsPercent == null ? "—" : `${overviewData.teacherAssessmentTimeliness.onTimeSubmissionsPercent}%`}
                     </span>
                   </div>
                   <div className="flex justify-between items-center text-sm">
                     <span className="text-muted-foreground">Pending Grading Workloads</span>
                     <span className="font-semibold text-amber-600">
-                      {overviewData?.teacherAssessmentTimeliness?.pendingGradingCount} tasks
+                      {overviewData?.teacherAssessmentTimeliness?.pendingGradingCount == null ? "—" : `${overviewData.teacherAssessmentTimeliness.pendingGradingCount} tasks`}
                     </span>
                   </div>
                 </div>

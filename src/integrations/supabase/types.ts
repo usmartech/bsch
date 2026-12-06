@@ -3488,6 +3488,7 @@ export type Database = {
           admission_id: string
           amount_due: number
           amount_paid: number
+          billing_academic_year: string | null
           billing_run_id: string | null
           created_at: string
           due_date: string | null
@@ -3502,6 +3503,7 @@ export type Database = {
           admission_id: string
           amount_due?: number
           amount_paid?: number
+          billing_academic_year?: string | null
           billing_run_id?: string | null
           created_at?: string
           due_date?: string | null
@@ -3515,6 +3517,7 @@ export type Database = {
           admission_id?: string
           amount_due?: number
           amount_paid?: number
+          billing_academic_year?: string | null
           billing_run_id?: string | null
           created_at?: string
           due_date?: string | null
@@ -3882,6 +3885,14 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      append_intervention_note: {
+        Args: { _id: string; _note: Json }
+        Returns: undefined
+      }
+      delete_finance_version: {
+        Args: { _actor: string; _id: string; _school: string }
+        Returns: undefined
+      }
       get_public_branding: {
         Args: Record<PropertyKey, never>
         Returns: {
@@ -3914,6 +3925,28 @@ export type Database = {
           _scope: string
           _target: string
           _year: string
+        }
+        Returns: Json
+      }
+      persist_conversation: {
+        Args: {
+          _actor: string
+          _group: boolean
+          _participants: string[]
+          _school: string
+          _title: string
+        }
+        Returns: Json
+      }
+      persist_direct_message: {
+        Args: {
+          _actor: string
+          _attachment_name: string
+          _attachment_url: string
+          _content: string
+          _conversation: string
+          _preview: string
+          _school: string
         }
         Returns: Json
       }
