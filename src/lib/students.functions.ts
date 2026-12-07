@@ -1,3 +1,4 @@
+import { resolveProvisionedSchool } from "@/lib/school.server";
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { assertAdmin, logAudit } from "@/lib/admin.server";
@@ -323,13 +324,16 @@ export const updateStudentDetail = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
     await assertAdmin(supabase, userId);
+    const school = await resolveProvisionedSchool(supabase);
+    if (!school) throw new Error("An active school membership is required.");
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
     const { data: current, error: curError } = await supabaseAdmin
       .from("admissions")
       .select("student_profile_id, parent_profile_id, admission_number")
       .eq("id", data.id)
-      .single();
+      .eq("school_id", school.id)
+      .maybeSingle();
 
     if (curError || !current) {
       throw new Error("Student admission record not found.");
@@ -370,7 +374,8 @@ export const updateStudentDetail = createServerFn({ method: "POST" })
         residence_district: data.residenceDistrict || null,
         status: data.status,
       })
-      .eq("id", data.id);
+      .eq("id", data.id)
+      .eq("school_id", school.id);
 
     if (updateError) throw new Error(updateError.message);
 
