@@ -12,6 +12,11 @@ const ADMIN_ROLES = new Set(["super_admin", "school_manager"]);
 export async function getRoles(supabase: SupabaseClient, userId: string): Promise<string[]> {
   const roles = new Set<string>();
 
+  // Suspended or inactive accounts hold no role powers, even with a live session.
+  const { data: profile, error: profileError } = await supabase.from("profiles").select("status").eq("id", userId).maybeSingle();
+  if (profileError) throw new Error("Could not verify account permissions.");
+  if (!profile || profile.status !== "active") return [];
+
   const { data: roleRows, error } = await supabase.from("user_roles").select("role").eq("user_id", userId);
   if (error) throw new Error("Could not verify account permissions.");
   for (const row of roleRows ?? []) {

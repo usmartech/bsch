@@ -5,8 +5,10 @@ import { getRoles } from "@/lib/admin.server";
 import { loadTeachingScope } from "@/lib/teaching.server";
 import { writeModulePolicy, writeVersionedConfiguration, STALE_SETTINGS_MESSAGE } from "@/lib/configuration-writes";
 
-function roleClient(roles: string[], failure: boolean = false) {
+function roleClient(roles: string[], failure: boolean = false, status: string = "active") {
   const from = vi.fn((table: string) => {
+    // Profile status can only remove powers; roles still come only from user_roles.
+    if (table === "profiles") return { select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: { status, role: "super_admin" }, error: null }) }) }) };
     if (table !== "user_roles") throw new Error("Unexpected authorization source");
     return { select: () => ({ eq: async () => ({ data: roles.map(role => ({ role })), error: failure ? { message: "denied" } : null }) }) };
   });
@@ -14,6 +16,9 @@ function roleClient(roles: string[], failure: boolean = false) {
 }
 
 describe("protected authorization source", () => {
+  it("gives suspended accounts no role powers even when role rows remain", async () => {
+    expect(await getRoles(roleClient(["super_admin"], false, "suspended"), "caller")).toEqual([]);
+  });
   it("does not grant profile privileges when protected roles are missing", async () => {
     expect(await getRoles(roleClient([]), "caller")).toEqual([]);
   });

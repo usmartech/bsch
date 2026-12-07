@@ -40,6 +40,9 @@ describe("selected database assessment", () => {
     const client = {
       from: (table: string) => {
         tables.push(table);
+        if (table === "profiles") {
+          return { select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: { status: "active", role: "super_admin" } }) }) }) };
+        }
         return {
           select: () => ({
             eq: async () => ({
@@ -50,7 +53,7 @@ describe("selected database assessment", () => {
       },
     };
     expect((await loadTeachingScope(client, "student-id")).isAdmin).toBe(false);
-    expect(tables).toEqual(["user_roles"]);
+    expect(tables).toEqual(["profiles", "user_roles"]);
   });
   it("uses configured categories, weights and grades for the same weighted total", () => {
     const rules = defaultRules();
