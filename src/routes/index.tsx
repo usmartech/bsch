@@ -15,7 +15,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { ACCESS_LABEL, ROLES, ROLE_META, type Role } from "@/lib/access";
 import { getSetupStatus, recordLogin, requestPasswordReset } from "@/lib/admin.functions";
-import { resolveStudentLogin } from "@/lib/admissions.functions";
+import { signInStudent } from "@/lib/admissions.functions";
 import { getPublicLandingData } from "@/lib/publicity.functions";
 import { NOTICE_LABEL_META, isNoticeActive, filterActiveSlides } from "@/lib/publicity";
 
@@ -356,36 +356,33 @@ function AuthPanel({
   const [busy, setBusy] = useState(false);
   const raiseReset = useServerFn(requestPasswordReset);
   const stampLogin = useServerFn(recordLogin);
-  const resolveStudent = useServerFn(resolveStudentLogin);
+  const studentSignIn = useServerFn(signInStudent);
 
   const signIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
 
-    // Student login is the parent email provided at admission + the child's
-    // admission number; it resolves to the student identity created then.
-    let loginEmail = email;
-    let loginPassword = password;
+    // Student login is the parent email + admission number + the student's own
+    // password, verified on the server; only the resulting session comes back.
+    let result;
     if (isStudent) {
       try {
-        const resolved = await resolveStudent({
-          data: { parentEmail: email, admissionNumber: admissionNumber.trim() },
+        const tokens = await studentSignIn({
+          data: { parentEmail: email, admissionNumber: admissionNumber.trim(), password },
         });
-        loginEmail = resolved.email;
-        loginPassword = admissionNumber.trim().toUpperCase();
+        result = await supabase.auth.setSession({
+          access_token: tokens.accessToken,
+          refresh_token: tokens.refreshToken,
+        });
       } catch (err) {
         setBusy(false);
-        toast.error(
-          err instanceof Error ? err.message : "Could not verify those admission details.",
-        );
+        toast.error(err instanceof Error ? err.message : "Could not verify those sign-in details.");
         return;
       }
+    } else {
+      result = await supabase.auth.signInWithPassword({ email, password });
     }
-
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email: loginEmail,
-      password: loginPassword,
-    });
+    const { data, error } = result;
     if (error || !data.user) {
       setBusy(false);
       toast.error(error?.message ?? "Sign in failed");
@@ -474,11 +471,12 @@ function AuthPanel({
                   onChange={(e) => setAdmissionNumber(e.target.value)}
                 />
                 <p className="text-xs text-muted-foreground">
-                  Students sign in with the parent email given at admission and their own
-                  admission number.
+                  Students sign in with the parent email given at admission, their own
+                  admission number and their password.
                 </p>
               </div>
-            ) : (
+            ) : null}
+            {(
               <div className="space-y-2">
                 <Label htmlFor="password">Password</Label>
                 <PasswordInput

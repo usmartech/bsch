@@ -116,6 +116,13 @@ export const resolveResetRequestSchema = z
     requestId: z.string().uuid(),
     action: z.enum(["approve", "reject"]),
     password: passwordSchema.optional(),
+    // Public requests carry no proof of account ownership, so approval requires the
+    // administrator to confirm they verified the requester's identity out of band.
+    identityVerified: z.boolean().optional(),
+  })
+  .refine((v) => v.action !== "approve" || v.identityVerified === true, {
+    message: "Confirm you verified the requester's identity before approving.",
+    path: ["identityVerified"],
   })
   .refine((v) => v.action !== "approve" || !!v.password, {
     message: "A new password is required to approve a reset request.",

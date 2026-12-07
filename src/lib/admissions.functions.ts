@@ -1,7 +1,7 @@
 import { generateStrongPassword } from "./password-policy";
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { assertAdmin, logAudit } from "@/lib/admin.server";
+import { assertAdmin, logAudit, managedSchoolScope } from "@/lib/admin.server";
 import { resolveProvisionedSchool } from "@/lib/school.server";
 import {
   admissionIdSchema,
@@ -152,11 +152,13 @@ export const createAdmission = createServerFn({ method: "POST" })
       await supabaseAdmin.from("user_roles").insert({ user_id: parentId, role: "parent", school_id: school.id });
     }
 
-    // 3. Student account: parent email + admission number.
+    // 3. Student account: parent email + admission number + a random password
+    // (never the guessable admission number).
+    const studentPassword = tempPassword();
     const loginEmail = studentLoginEmail(admissionNumber);
     const { data: student, error: studentError } = await supabaseAdmin.auth.admin.createUser({
       email: loginEmail,
-      password: admissionNumber,
+      password: studentPassword,
       email_confirm: true,
       user_metadata: { full_name: row.student_name, parent_email: parentEmail },
     });
@@ -175,6 +177,7 @@ export const createAdmission = createServerFn({ method: "POST" })
       gender: row.gender,
       class_name: row.class_admitted,
       admission_number: admissionNumber,
+      force_password_change: true,
     });
     await supabaseAdmin.from("user_roles").insert({ user_id: student.user.id, role: "student", school_id: school.id });
 
@@ -199,7 +202,7 @@ export const createAdmission = createServerFn({ method: "POST" })
       admissionNumber,
       parentEmail,
       parentPassword,
-      studentPassword: admissionNumber,
+      studentPassword,
     };
   });
 
@@ -209,18 +212,22 @@ export const updateAdmission = createServerFn({ method: "POST" })
   .inputValidator((d: unknown) => updateAdmissionSchema.parse(d))
   .handler(async ({ data, context }) => {
     await assertAdmin(context.supabase, context.userId);
+    const scope = await managedSchoolScope(context.supabase, context.userId);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const row = toRow(data);
-    const { data: current } = await supabaseAdmin
+    let currentQuery = supabaseAdmin
       .from("admissions")
-      .select("student_profile_id, admission_number")
-      .eq("id", data.id)
-      .maybeSingle();
+      .select("student_profile_id, admission_number, school_id")
+      .eq("id", data.id);
+    if (scope !== null) currentQuery = currentQuery.eq("school_id", scope);
+    const { data: current } = await currentQuery.maybeSingle();
+    if (!current) throw new Error("Admission not found.");
 
     const { error } = await supabaseAdmin
       .from("admissions")
       .update({ ...row, status: data.status ?? "admitted" })
-      .eq("id", data.id);
+      .eq("id", data.id)
+      .eq("school_id", current.school_id as string);
     if (error) throw new Error(error.message);
 
     if (current?.student_profile_id) {
@@ -248,14 +255,17 @@ export const deleteAdmission = createServerFn({ method: "POST" })
   .inputValidator((d: unknown) => admissionIdSchema.parse(d))
   .handler(async ({ data, context }) => {
     await assertAdmin(context.supabase, context.userId);
+    const scope = await managedSchoolScope(context.supabase, context.userId);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: row } = await supabaseAdmin
+    let rowQuery = supabaseAdmin
       .from("admissions")
-      .select("student_profile_id, parent_profile_id, admission_number, parent_email")
-      .eq("id", data.id)
-      .maybeSingle();
+      .select("student_profile_id, parent_profile_id, admission_number, parent_email, school_id")
+      .eq("id", data.id);
+    if (scope !== null) rowQuery = rowQuery.eq("school_id", scope);
+    const { data: row } = await rowQuery.maybeSingle();
+    if (!row) throw new Error("Admission not found.");
 
-    await supabaseAdmin.from("admissions").delete().eq("id", data.id);
+    await supabaseAdmin.from("admissions").delete().eq("id", data.id).eq("school_id", row.school_id as string);
     if (row?.student_profile_id) {
       await supabaseAdmin.from("profiles").delete().eq("id", row.student_profile_id);
       await supabaseAdmin.auth.admin.deleteUser(row.student_profile_id);
@@ -326,12 +336,15 @@ export const recordExeat = createServerFn({ method: "POST" })
   });
 
 /**
- * Public: translate a student login (parent email + admission number) into the
- * internal login identity. It never reveals whether either value exists.
+ * Public: student sign-in (parent email + admission number + password). The
+ * internal login identity is resolved and the password checked on the server,
+ * so the identity is never returned and the admission number alone is useless.
+ * Only session tokens for a verified sign-in are returned.
  */
-export const resolveStudentLogin = createServerFn({ method: "POST" })
+export const signInStudent = createServerFn({ method: "POST" })
   .inputValidator((d: unknown) => studentLoginSchema.parse(d))
   .handler(async ({ data }) => {
+    const failure = "Those student sign-in details are not correct.";
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { data: row } = await supabaseAdmin
       .from("admissions")
@@ -339,10 +352,20 @@ export const resolveStudentLogin = createServerFn({ method: "POST" })
       .eq("parent_email", data.parentEmail.trim().toLowerCase())
       .eq("admission_number", data.admissionNumber.trim().toUpperCase())
       .maybeSingle();
-    if (!row?.student_login_email) {
-      throw new Error("No student matches that parent email and admission number.");
-    }
-    return { email: row.student_login_email as string };
+    if (!row?.student_login_email) throw new Error(failure);
+
+    const { createClient } = await import("@supabase/supabase-js");
+    const url = process.env["SUPABASE_URL"]!;
+    const key = (process.env["SUPABASE_PUBLISHABLE_KEY"] ?? process.env["SUPABASE_ANON_KEY"])!;
+    const anon = createClient(url, key, {
+      auth: { storage: undefined, persistSession: false, autoRefreshToken: false },
+    });
+    const { data: auth, error } = await anon.auth.signInWithPassword({
+      email: row.student_login_email as string,
+      password: data.password,
+    });
+    if (error || !auth.session) throw new Error(failure);
+    return { accessToken: auth.session.access_token, refreshToken: auth.session.refresh_token };
   });
 
 /** Parent: every child admitted under this parent's email, with class teacher. */

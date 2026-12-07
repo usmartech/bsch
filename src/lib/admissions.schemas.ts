@@ -48,6 +48,7 @@ export const admissionIdSchema = z.object({ id: z.string().uuid() });
 export const studentLoginSchema = z.object({
   parentEmail: z.string().email().max(200),
   admissionNumber: z.string().min(4).max(60),
+  password: z.string().min(1).max(200),
 });
 
 export const classTeacherSchema = z.object({

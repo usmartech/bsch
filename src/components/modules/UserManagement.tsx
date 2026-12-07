@@ -153,6 +153,10 @@ export function UserManagement() {
   );
 
   const approveRequest = async (row: ResetRow) => {
+    const verified = window.confirm(
+      `Anyone can submit a reset request. Have you confirmed in person or through a known contact that this request really comes from the owner of ${row.email}?`,
+    );
+    if (!verified) return;
     const password = window.prompt(
       `New password for ${row.email} (8+ chars, upper, lower, number, special)`,
       generateSecurePassword(),
@@ -164,7 +168,7 @@ export function UserManagement() {
       return;
     }
     try {
-      await resolveRequest({ data: { requestId: row.id, action: "approve", password } });
+      await resolveRequest({ data: { requestId: row.id, action: "approve", password, identityVerified: true } });
       toast.success("Password reset. Share it with the user securely.");
       await load();
     } catch (err) {

@@ -226,6 +226,17 @@ export const saveLibraryBook = createServerFn({ method: "POST" })
     await assertStaffOrAdmin(context.supabase, context.userId);
     const school = await resolveProvisionedSchool(context.supabase);
 
+    // Availability is derived from total copies minus active loans, never taken from the caller.
+    let activeLoans = 0;
+    if (data.id) {
+      const { count, error: loanError } = await context.supabase
+        .from("library_loans").select("id", { count: "exact", head: true })
+        .eq("book_id", data.id).in("status", ["issued", "overdue"]);
+      if (loanError) throw new Error("Could not read active loans for this book.");
+      activeLoans = count ?? 0;
+    }
+    if (data.totalCopies < activeLoans) throw new Error("Total copies cannot be fewer than copies currently on loan.");
+
     const row = {
       school_id: school?.id ?? null,
       isbn: data.isbn,
@@ -236,7 +247,7 @@ export const saveLibraryBook = createServerFn({ method: "POST" })
       publication_year: data.publicationYear || null,
       call_number: data.callNumber,
       total_copies: data.totalCopies,
-      available_copies: data.availableCopies,
+      available_copies: data.totalCopies - activeLoans,
       status: data.status,
       shelf_location: data.shelfLocation,
       description: data.description,
@@ -309,7 +320,8 @@ export const autoPopulateBorrowerInfo = createServerFn({ method: "GET" })
     const opsRules = await loadOpsRules(supabase);
     const policies = getLibraryPolicies(opsRules);
 
-    const term = data.query.trim().toLowerCase();
+    // Strip PostgREST filter syntax so the term can never add or alter filter clauses.
+    const term = data.query.trim().toLowerCase().replace(/[^\p{L}\p{N}@\s_-]/gu, "").replace(/[%_]/g, "\\$&");
     if (!term) return { students: [], staff: [] };
 
     const results: {
@@ -557,6 +569,7 @@ export const issueLibraryLoan = createServerFn({ method: "POST" })
         identifier: admission.admission_number ?? "", className: admission.class_admitted ?? "", department: "" };
     } else {
       if (!data.borrowerProfileId) throw new Error("Select a saved staff record.");
+      if (data.borrowerProfileId === context.userId) throw new Error("Another staff member must issue a loan to you.");
       const { data: profile, error } = await supabase.from("profiles").select("id, full_name, employee_id, department, status")
         .eq("id", data.borrowerProfileId).eq("school_id", school.id).single();
       if (error || !profile || profile.status !== "active" || !(await isStaffOrAdmin(supabase, profile.id))) throw new Error("An active staff record is required.");

@@ -77,6 +77,7 @@ export function AdmissionsManagement() {
     admissionNumber: string;
     parentEmail: string;
     parentPassword: string | null;
+    studentPassword: string;
   } | null>(null);
 
   const [search, setSearch] = useState("");
@@ -136,6 +137,7 @@ export function AdmissionsManagement() {
           admissionNumber: res.admissionNumber,
           parentEmail: res.parentEmail,
           parentPassword: res.parentPassword,
+          studentPassword: res.studentPassword,
         });
         toast.success(`Admitted — admission number ${res.admissionNumber}`);
       }
@@ -391,6 +393,7 @@ export function AdmissionsManagement() {
                 label="Student login"
                 value={`${credentials.parentEmail} + ${credentials.admissionNumber}`}
               />
+              <Detail label="Student password" value={credentials.studentPassword} />
             </dl>
           )}
           <DialogFooter>

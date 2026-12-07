@@ -106,12 +106,20 @@ export const addPayrollEntry = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     if (data.period) await assertPeriodOpen(context.supabase, { period: periodOfLabel(data.period) });
     await assertAdmin(context.supabase, context.userId);
+    // Payroll is tied to a saved staff record whose recorded salary is authoritative;
+    // nobody may create their own payroll entry.
+    if (!data.staffId) throw new Error("Select a saved staff record for this payroll entry.");
+    if (data.staffId === context.userId) throw new Error("Another administrator must add your own payroll entry.");
+    const { data: staff, error: staffError } = await context.supabase
+      .from("profiles").select("id, salary, status").eq("id", data.staffId).maybeSingle();
+    if (staffError || !staff || staff.status !== "active") throw new Error("An active staff record is required.");
+    const basicSalary = staff.salary != null ? Number(staff.salary) : data.basicSalary;
     const { error } = await context.supabase.from("finance_payroll").insert({
-      staff_id: data.staffId ?? null,
+      staff_id: data.staffId,
       employee_id: data.employeeId || null,
       employee_name: data.employeeName,
       position: data.position || null,
-      basic_salary: data.basicSalary,
+      basic_salary: basicSalary,
       allowances: data.allowances,
       deductions: data.deductions,
       period: data.period || null,
@@ -121,7 +129,7 @@ export const addPayrollEntry = createServerFn({ method: "POST" })
     await logAudit(context.supabase, context.userId, {
       action: "payroll_entry_added",
       description: `Added payroll entry for ${data.employeeName}`,
-      details: { basicSalary: data.basicSalary },
+      details: { basicSalary },
     });
     return { ok: true };
   });

@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { resolveProvisionedSchool } from "@/lib/school.server";
 
 const ADMIN_ROLES = new Set(["super_admin", "school_manager"]);
 
@@ -65,6 +66,33 @@ export async function assertCanManageAccount(
   if (targetRoles.some((r) => ADMIN_ROLES.has(r))) {
     throw new Error("Forbidden: only a Super Admin can modify an administrator account.");
   }
+}
+
+/**
+ * School scope for account administration: a global Super Admin manages every
+ * school (null), everyone else only their own active school membership.
+ */
+export async function managedSchoolScope(supabase: SupabaseClient, userId: string): Promise<string | null> {
+  if (await isSuperAdmin(supabase, userId)) return null;
+  const school = await resolveProvisionedSchool(supabase);
+  if (!school) throw new Error("School ownership is required.");
+  return school.id;
+}
+
+/** Rejects a target account outside the caller's school (reported as not found). */
+export async function assertAccountInScope(admin: SupabaseClient | any, scope: string | null, targetUserId: string) {
+  if (scope === null) return;
+  const { data, error } = await admin.from("profiles").select("school_id").eq("id", targetUserId).maybeSingle();
+  if (error) throw new Error("Could not verify the account's school.");
+  if (!data || data.school_id !== scope) throw new Error("Account not found.");
+}
+
+/** Emails of accounts in a school, used to scope reset requests (which carry no school). */
+export async function schoolAccountEmails(admin: SupabaseClient | any, scope: string, emails: string[]) {
+  if (emails.length === 0) return new Set<string>();
+  const { data, error } = await admin.from("profiles").select("email").eq("school_id", scope).in("email", emails);
+  if (error) throw new Error("Could not verify the account's school.");
+  return new Set((data ?? []).map((r: { email: string | null }) => (r.email ?? "").toLowerCase()));
 }
 
 export async function logAudit(

@@ -21,12 +21,15 @@ import {
 } from "@/lib/admin.schemas";
 import {
   ACCOUNT_COLUMNS,
+  assertAccountInScope,
   assertAdmin,
   assertCanManageAccount,
   assertSuperAdmin,
   isAdmin,
   isSuperAdmin,
   logAudit,
+  managedSchoolScope,
+  schoolAccountEmails,
 } from "@/lib/admin.server";
 
 /** Has the system already been initialised with a super admin? */
@@ -60,6 +63,14 @@ export const runInitialSetup = createServerFn({ method: "POST" })
       .select("id", { count: "exact", head: true })
       .eq("role", "super_admin");
     if ((count ?? 0) > 0) throw new Error("Setup has already been completed for this system.");
+    // Bootstrap is only for a brand-new system: once any account or school exists,
+    // administrators must be created by an existing Super Admin.
+    const [{ count: profileCount, error: profileError }, { count: schoolCount, error: schoolError }] = await Promise.all([
+      supabaseAdmin.from("profiles").select("id", { count: "exact", head: true }),
+      supabaseAdmin.from("schools").select("id", { count: "exact", head: true }),
+    ]);
+    if (profileError || schoolError) throw new Error("Could not verify setup status.");
+    if ((profileCount ?? 0) > 0 || (schoolCount ?? 0) > 0) throw new Error("Setup has already been completed for this system.");
 
     const created: string[] = [];
     const pairs = [
@@ -323,6 +334,7 @@ export const setAccountStatus = createServerFn({ method: "POST" })
     await assertAdmin(context.supabase, context.userId);
     await assertCanManageAccount(context.supabase, context.userId, data.userId);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    await assertAccountInScope(supabaseAdmin, await managedSchoolScope(context.supabase, context.userId), data.userId);
     const { error } = await supabaseAdmin
       .from("profiles")
       .update({ status: data.status })
@@ -423,6 +435,7 @@ export const adminResetPassword = createServerFn({ method: "POST" })
     await assertAdmin(context.supabase, context.userId);
     await assertCanManageAccount(context.supabase, context.userId, data.userId);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    await assertAccountInScope(supabaseAdmin, await managedSchoolScope(context.supabase, context.userId), data.userId);
     const { error } = await supabaseAdmin.auth.admin.updateUserById(data.userId, {
       password: data.password,
     });
@@ -467,13 +480,17 @@ export const listResetRequests = createServerFn({ method: "GET" })
     // Reset requests' own-row policies read auth.users, which signed-in roles cannot;
     // admins are verified above, so read through the privileged client.
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const scope = await managedSchoolScope(context.supabase, context.userId);
     const { data, error } = await supabaseAdmin
       .from("password_reset_requests")
       .select("id, email, note, status, created_at, handled_at, handled_by")
       .order("created_at", { ascending: false })
-      .limit(100);
+      .limit(scope === null ? 100 : 500);
     if (error) throw new Error(error.message);
-    return data ?? [];
+    if (scope === null) return data ?? [];
+    const rows = data ?? [];
+    const allowed = await schoolAccountEmails(supabaseAdmin, scope, [...new Set(rows.map((r) => r.email.toLowerCase()))]);
+    return rows.filter((r) => allowed.has(r.email.toLowerCase())).slice(0, 100);
   });
 
 /**
@@ -494,6 +511,10 @@ export const resolveResetRequest = createServerFn({ method: "POST" })
       .maybeSingle();
     if (readError) throw new Error(readError.message);
     if (!request) throw new Error("That reset request no longer exists.");
+    const scope = await managedSchoolScope(context.supabase, context.userId);
+    if (scope !== null && !(await schoolAccountEmails(supabaseAdmin, scope, [request.email.toLowerCase()])).has(request.email.toLowerCase())) {
+      throw new Error("That reset request no longer exists.");
+    }
     if (request.status !== "pending") throw new Error("This request has already been handled.");
 
     const now = new Date().toISOString();
@@ -516,10 +537,11 @@ export const resolveResetRequest = createServerFn({ method: "POST" })
     const { data: profile } = await supabaseAdmin
       .from("profiles")
       .select("id, email")
-      .ilike("email", request.email)
+      .eq("email", request.email.toLowerCase())
       .maybeSingle();
     if (!profile) throw new Error("No account exists for that email address.");
     await assertCanManageAccount(context.supabase, context.userId, profile.id);
+    await assertAccountInScope(supabaseAdmin, scope, profile.id);
 
     const { error: authError } = await supabaseAdmin.auth.admin.updateUserById(profile.id, {
       password: data.password!,
@@ -539,9 +561,10 @@ export const resolveResetRequest = createServerFn({ method: "POST" })
 
     await logAudit(context.supabase, context.userId, {
       action: "reset_approved",
-      description: `Approved password reset for ${profile.email}`,
+      description: `Approved password reset for ${profile.email} after identity verification`,
       targetUserId: profile.id,
       targetEmail: profile.email,
+      details: { identityVerified: true, requestId: request.id },
     });
     return { ok: true, status: "completed" as const };
   });
@@ -553,6 +576,13 @@ export const deleteResetRequest = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     await assertAdmin(context.supabase, context.userId);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const scope = await managedSchoolScope(context.supabase, context.userId);
+    if (scope !== null) {
+      const { data: request } = await supabaseAdmin.from("password_reset_requests").select("email").eq("id", data.requestId).maybeSingle();
+      if (!request || !(await schoolAccountEmails(supabaseAdmin, scope, [request.email.toLowerCase()])).has(request.email.toLowerCase())) {
+        throw new Error("That reset request no longer exists.");
+      }
+    }
     const { error } = await supabaseAdmin
       .from("password_reset_requests")
       .delete()

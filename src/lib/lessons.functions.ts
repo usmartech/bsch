@@ -1,3 +1,4 @@
+import { resolveProvisionedSchool } from "@/lib/school.server";
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { assertPeriodOpen } from "@/lib/academic-calendar.server";
@@ -294,9 +295,15 @@ export const completeLesson = createServerFn({ method: "POST" })
       }
     }
 
-    const { error: compErr } = await context.supabase
+    // Completion is written only here, after the quiz checks above; learners have
+    // no direct write access to completion rows.
+    const school = await resolveProvisionedSchool(context.supabase);
+    if (!school) throw new Error("School ownership is required.");
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { error: compErr } = await supabaseAdmin
       .from("lesson_completions")
       .upsert({
+        school_id: school.id,
         lesson_id: data.lessonId,
         student_id: context.userId,
         admission_id: admission.id,

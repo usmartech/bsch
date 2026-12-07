@@ -1,7 +1,7 @@
 import { resolveProvisionedSchool } from "@/lib/school.server";
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { assertAdmin, logAudit } from "@/lib/admin.server";
+import { assertAdmin, logAudit, managedSchoolScope } from "@/lib/admin.server";
 import { assertPeriodOpen, loadCalendar, loadRules } from "@/lib/academic-calendar.server";
 import { loadTeachingScope } from "@/lib/teaching.server";
 import { parsePeopleRules, PEOPLE_FEATURE_KEY } from "@/lib/people-rules";
@@ -421,20 +421,23 @@ export const updateStudentClass = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
     await assertAdmin(supabase, userId);
+    const scope = await managedSchoolScope(supabase, userId);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
-    const { data: current } = await supabaseAdmin
+    let currentQuery = supabaseAdmin
       .from("admissions")
-      .select("student_name, admission_number, student_profile_id, class_admitted")
-      .eq("id", data.id)
-      .single();
+      .select("student_name, admission_number, student_profile_id, class_admitted, school_id")
+      .eq("id", data.id);
+    if (scope !== null) currentQuery = currentQuery.eq("school_id", scope);
+    const { data: current } = await currentQuery.maybeSingle();
 
     if (!current) throw new Error("Student not found.");
 
     const { error } = await supabaseAdmin
       .from("admissions")
       .update({ class_admitted: data.className })
-      .eq("id", data.id);
+      .eq("id", data.id)
+      .eq("school_id", current.school_id as string);
 
     if (error) throw new Error(error.message);
 
