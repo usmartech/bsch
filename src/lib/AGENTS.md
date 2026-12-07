@@ -8,3 +8,5 @@
 - Operations modules use operations-rules.server.ts and the staff gate in admin.server.ts; protected transactional saves keep library inventory, finance versions/billing and conversations consistent without read-time seeding.
 - Student support uses academic-access.server.ts for teaching-assignment scope; performance-policies.ts reads Academic Configuration, including strategy lists, so there is no independent risk editor.
 - Billing identities include the authoritative academic year and period via billing-contract.ts; transactional persistence prevents retries or overlapping scopes from creating duplicate charges.
+- Account admin is school-scoped via managedSchoolScope/assertAccountInScope (admin.server.ts); getRoles and private.has_role grant nothing to non-active profiles — one tenant/suspension rule.
+- Student sign-in is verified server-side by signInStudent and returns only session tokens; student passwords are random, never the admission number.
